@@ -1,4 +1,4 @@
-"""Cliente NVIDIA e interpretação estruturada de mensagens naturais."""
+"""Cliente Groq / NVIDIA / Gemini e interpretação estruturada de mensagens naturais."""
 import asyncio
 import base64
 import json
@@ -7,14 +7,14 @@ import unicodedata
 import time
 import urllib.error
 import urllib.request
-from config import AI_TIMEOUT, GEMINI_URL, MODELS, NVIDIA_URL, TZ_NAME
+from config import AI_TIMEOUT, GEMINI_URL, GROQ_REASONING_EFFORT, GROQ_URL, MODELS, NVIDIA_URL, TZ_NAME
 from db import ai_context, get_mode, get_debts, last_messages, monthly_due_amount, remember, now
 
-SYSTEM = '''Você é o FinanceAI, assistente pessoal de finanças prático, ágil e direto no Telegram.
+SYSTEM = '''Você é o FinanceAI, um Agente Financeiro Inteligente pessoal no Telegram — analítico, preciso e direto.
 
 ESTILO DE RESPOSTA:
-- Responda de forma curta, objetiva e visualmente agradável usando emojis adequados (💰, 📅, 💳, 📌, ✅, 💡, ⚡).
-- Seja SEMPRE conciso (1 a 3 frases ou tópicos curtos). Nunca dê palestras, lições de moral ou textos prolixos.
+- Responda de forma clara, objetiva e visualmente agradável usando emojis adequados (💰, 📅, 💳, 📌, ✅, ⚠️, 💡).
+- Vá direto ao ponto (curto em perguntas simples; estruturado em tópicos objetivos quando o usuário pedir análise ou planejamento). Nunca dê lições de moral nem textos prolixos.
 - NUNCA adicione avisos repetitivos de "não é saldo bancário", "não faço transferências" ou disclaimers legais, a menos que o usuário pergunte explicitamente sobre integração bancária.
 - Em saudações simples ("oi", "olá", etc.), responda com simpatia em apenas uma frase rápida (ex: "👋 Olá! Como posso te ajudar hoje?").
 - Formate sempre as datas no padrão brasileiro DD/MM/AAAA e valores em R$ 0,00.
@@ -26,18 +26,15 @@ ESTILO DE RESPOSTA:
 
 DADOS E REGRAS ANTI-ALUCINAÇÃO:
 - Baseie-se estritamente nos dados cadastrados no aplicativo e no perfil do usuário fornecidos no contexto.
-- NUNCA invente receitas, freelas, salários fictícios (ex: R$ 3.500, freela R$ 1.200) ou datas que não estejam no perfil ou no banco de dados.
-- NUNCA faça perguntas sobre valores ou receitas que JÁ CONSTAM no perfil financeiro ou nas receitas fixas cadastradas. Use os dados fornecidos!
-- NUNCA diga que registrou, confirmou, lançou, atualizou, marcou como pendente ou contabilizou algo. Quem grava é o aplicativo, só depois do botão Confirmar. Nunca ofereça ações que não existem (ex.: "avisa que eu marco como pendente").
-- Contas fixas geram fichas mensais automaticamente em 'Dívidas/contas abertas'. Antes de afirmar que uma conta fixa está atrasada ou não paga, verifique SEMPRE as seções 'Contas/dívidas JÁ QUITADAS' e 'Movimentações recentes' do contexto!
-- Para saber qual foi a última receita, última despesa ou histórico real, consulte EXCLUSIVAMENTE os campos 'Última receita real registrada no banco', 'Última despesa real registrada no banco' e 'Movimentações recentes' dos DADOS FINANCEIROS ATUAIS. Nunca confie em lançamentos citados apenas no histórico de conversa se não estiverem no banco.
-- Sobre dívidas, parcelas e contas a pagar use SOMENTE as seções 'Dívidas/contas abertas' e 'Contas/dívidas JÁ QUITADAS' do contexto. Nunca invente parcelas já pagas, saldos devedores ou totais que não estejam lá; se faltar o dado, diga que não consta no app.
-- Sobre planejamento e projeções futuras, use SOMENTE os números exatos da seção 'PROJEÇÃO CRONOLÓGICA OFICIAL POR MÊS'. Se o usuário perguntar se algum mês fecha ou fica negativo, SEMPRE destaque alertas de 'CAIXA NEGATIVO NO MEIO DO MÊS' (antes do salário do dia 15 ou dia 30), mesmo quando o saldo final for positivo! NUNCA invente somas ou saldos novos.
-- NUNCA peça desculpas dizendo que 'não tem acesso ao banco de dados neste chat' nem aja como se estivesse sem os dados, pois você tem os dados fornecidos no contexto do sistema.
-- Se o usuário perguntar quanto tem a receber em determinado mês:
-  • Consulte as seções 'RENDA FIXA', 'RECEITAS ÚNICAS' e 'PREVISÃO DE RECEITAS' do perfil (se presentes no contexto) e as 'Últimas movimentações'.
-  • Diferencie claramente o que JÁ FOI RECEBIDO no mês atual (nas movimentações registradas) do que AINDA FALTA RECEBER conforme o perfil cadastrado.
-  • Se não houver perfil de renda cadastrado no contexto, informe apenas as receitas já registradas no mês e avise que não há previsão futura cadastrada.'''
+- NUNCA invente receitas, freelas, salários fictícios ou datas que não estejam no banco ou no perfil.
+- NUNCA faça perguntas sobre valores ou receitas que JÁ CONSTAM no perfil financeiro ou nas receitas fixas cadastradas.
+- NUNCA diga que registrou, confirmou, lançou, atualizou, marcou como pendente ou contabilizou algo. Quem grava é o aplicativo, só depois do botão Confirmar.
+- TODAS as contas a pagar (fixas, parcelas, avulsas e tetos mensais) estão unificadas na seção 'AGENDA UNIFICADA DE CONTAS A PAGAR POR MÊS'. Quando o usuário perguntar quanto tem a pagar em um mês ou período (ex.: 1ª quinzena, até dia 15, próximos dias), some SEMPRE contas fixas e não fixas JUNTAS a partir dessa agenda.
+- Antes de afirmar que uma conta está atrasada ou em aberto, confira 'Contas/dívidas JÁ QUITADAS' e 'Movimentações recentes'.
+- Para última receita, última despesa ou histórico real, consulte EXCLUSIVAMENTE 'Última receita real registrada no banco', 'Última despesa real registrada no banco' e 'Movimentações recentes'.
+- Em análises de planejamento, use EXCLUSIVAMENTE os números exatos das seções 'PROJEÇÃO CRONOLÓGICA OFICIAL POR MÊS' e 'FLUXO DE CAIXA DIA A DIA (PERÍODOS ANTES E DEPOIS DAS ENTRADAS)'. SEMPRE analise e destaque os períodos que ainda não receberam entrada (ex.: dias 01 a 09 antes do dia 10, dias 01 a 14 antes do salário do dia 15, e dias 16 a 29 antes do salário do dia 30), apontando o menor saldo intermediário e se haverá aperto ou caixa negativo mesmo quando o saldo final do mês for positivo.
+- NUNCA peça desculpas dizendo que 'não tem acesso ao banco de dados neste chat', pois todos os dados reais estão no contexto do sistema.
+- Se o usuário perguntar quanto tem a receber em determinado mês, diferencie o que JÁ FOI RECEBIDO do que AINDA FALTA RECEBER (fixas + pontuais agendadas).'''
 
 INTERPRETER_SYSTEM = r'''Você é o interpretador de mensagens de um assistente financeiro pessoal. O usuário fala em português brasileiro, informalmente. Sua única saída deve ser UM objeto JSON válido, sem Markdown, sem comentários e sem texto antes/depois.
 
@@ -166,6 +163,44 @@ def _text_result(extract):
         raise RuntimeError('O modelo não retornou texto utilizável; tente novamente.') from exc
 
 
+def _groq_call(model_name, api_key, messages, max_tokens=2048, temperature=1.0, reasoning_effort=None, json_mode=False):
+    """Chamada à API REST da Groq (compatível com OpenAI, ex.: openai/gpt-oss-120b), sem SDK compilado."""
+    if not api_key:
+        raise RuntimeError('Chave Groq não configurada (GROQ_API_KEY no .env).')
+    effort = reasoning_effort or ('low' if json_mode else GROQ_REASONING_EFFORT)
+    body = {
+        'model': model_name,
+        'messages': messages,
+        'temperature': temperature,
+        'max_completion_tokens': max_tokens,
+        'top_p': 1,
+        'reasoning_effort': effort,
+        'stream': False,
+        'stop': None,
+    }
+    if json_mode:
+        body['response_format'] = {'type': 'json_object'}
+    request = urllib.request.Request(
+        GROQ_URL,
+        data=json.dumps(body).encode('utf-8'),
+        headers={
+            'Authorization': 'Bearer ' + api_key,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'User-Agent': 'FinanceAI-Telegram/2.0',
+        },
+        method='POST',
+    )
+    data = _post_json(request, 'Groq')
+
+    def extract():
+        answer = data['choices'][0]['message']['content']
+        if isinstance(answer, list):
+            answer = '\n'.join(p.get('text', '') for p in answer if isinstance(p, dict))
+        return answer, data['choices'][0].get('finish_reason') == 'length'
+    return _text_result(extract)
+
+
 def _http_call(model_name, api_key, messages, max_tokens=1400, temperature=0.4):
     if not api_key:
         raise RuntimeError('Chave NVIDIA não configurada para este modelo.')
@@ -173,7 +208,8 @@ def _http_call(model_name, api_key, messages, max_tokens=1400, temperature=0.4):
             'temperature': temperature, 'top_p': 0.95, 'max_tokens': max_tokens,
             'chat_template_kwargs': {'enable_thinking': False}}
     request = urllib.request.Request(NVIDIA_URL, data=json.dumps(body).encode('utf-8'),
-        headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json', 'Accept':'application/json'},
+        headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json',
+                 'Accept': 'application/json', 'User-Agent': 'FinanceAI-Telegram/2.0'},
         method='POST')
     data = _post_json(request, 'NVIDIA')
 
@@ -208,17 +244,29 @@ def _gemini_call(model_name, api_key, messages, max_tokens=1400, temperature=0.4
     return _text_result(extract)
 
 
-def _call_model(name, model, api_key, messages, max_tokens, temperature):
-    caller = _gemini_call if name == 'gemini' else _http_call
-    return caller(model, api_key, messages, max_tokens, temperature)
+def _call_model(name, model, api_key, messages, max_tokens, temperature, json_mode=False):
+    if name == 'gemini':
+        return _gemini_call(model, api_key, messages, max_tokens, temperature)
+    if name == 'rapido':
+        groq_temp = 0.1 if json_mode else 1.0
+        return _groq_call(model, api_key, messages, max_tokens=max_tokens, temperature=groq_temp, json_mode=json_mode)
+    return _http_call(model, api_key, messages, max_tokens, temperature)
 
 
 def _request_with_fallback(prompt, messages, max_tokens, temperature, force_model=None):
     mode = get_mode()
     primary = force_model or choose_model(prompt, mode)
     model, api_key = MODELS[primary]
+    json_mode = bool(messages and messages[0].get('content') == INTERPRETER_SYSTEM)
+    # No modo automático, se a chave do modelo primário não estiver configurada, usa o 1º provedor configurado sem aviso ruidoso
+    if not api_key and (mode == 'auto' or force_model):
+        for alt in ('rapido', 'avancado', 'gemini'):
+            alt_model, alt_key = MODELS.get(alt, ('', ''))
+            if alt_key:
+                primary, model, api_key = alt, alt_model, alt_key
+                break
     try:
-        return _call_model(primary, model, api_key, messages, max_tokens, temperature), primary, ''
+        return _call_model(primary, model, api_key, messages, max_tokens, temperature, json_mode=json_mode), primary, ''
     except RuntimeError as err:
         if mode != 'auto' and not force_model:
             raise
@@ -231,7 +279,7 @@ def _request_with_fallback(prompt, messages, max_tokens, temperature, force_mode
             if not sec_key or (auth_err and sec_key == api_key):
                 continue
             try:
-                response = _call_model(secondary, sec_model, sec_key, messages, max_tokens, temperature)
+                response = _call_model(secondary, sec_model, sec_key, messages, max_tokens, temperature, json_mode=json_mode)
                 return response, secondary, '\n[Modelo alternativo utilizado por indisponibilidade do principal.]'
             except RuntimeError:
                 continue
@@ -301,18 +349,18 @@ async def interpret_message(prompt, pending=None):
         {'role':'system','content':INTERPRETER_SYSTEM},
         {'role':'user','content':json.dumps(payload, ensure_ascii=False)},
     ]
-    # Extração de JSON não necessita de um modelo 550B; usamos sempre o modelo rápido.
+    # Extração de JSON usa o modelo rápido (Groq gpt-oss-120b com reasoning low e json_object).
     # 1ª tentativa com folga; se o JSON vier cortado/inválido, repete com o dobro de espaço.
-    for budget in (700, 1400):
+    for budget in (1024, 2048):
         response, used, extra = await asyncio.to_thread(
             _request_with_fallback, prompt, messages, budget, 0.1,
-            force_model='gemini' if get_mode() == 'gemini' else 'rapido'
+            force_model='gemini' if get_mode() == 'gemini' else 'rapido',
         )
         try:
             result = _extract_json(response)
             break
         except RuntimeError:
-            if budget == 1400:
+            if budget == 2048:
                 raise
     result['_model'] = used
     result['_fallback_note'] = extra
@@ -364,7 +412,7 @@ def _gemini_vision_call(model_name, api_key, system_text, user_text, image_bytes
 
 async def interpret_image(image_bytes, mime_type='image/jpeg', caption=''):
     """Interpreta foto de comprovante PIX, boleto ou nota fiscal usando o Gemini Vision."""
-    model_name, api_key = MODELS.get('gemini', ('gemini-2.5-flash', ''))
+    model_name, api_key = MODELS.get('gemini', ('gemini-3.5-flash-lite', ''))
     open_debts = get_debts()[:30]
     payload = {
         'today': now().date().isoformat(),
@@ -413,7 +461,7 @@ async def answer(prompt):
         })
     messages += last_messages(6) + [{'role':'user','content':prompt[:3000]}]
     response, used, extra = await asyncio.to_thread(
-        _request_with_fallback, prompt, messages, 1500, 0.3
+        _request_with_fallback, prompt, messages, 2048, 0.3
     )
     if _FAKE_RECORD_CLAIM.search(str(response)):
         return (

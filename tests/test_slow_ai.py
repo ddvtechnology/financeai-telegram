@@ -60,9 +60,12 @@ class SlowAiTests(unittest.TestCase):
         server, calls = make_server(script)
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
-        patch = mock.patch.object(ai, 'NVIDIA_URL', f'http://127.0.0.1:{server.server_port}/v1/chat/completions')
-        patch.start()
-        self.addCleanup(patch.stop)
+        patch_nv = mock.patch.object(ai, 'NVIDIA_URL', f'http://127.0.0.1:{server.server_port}/v1/chat/completions')
+        patch_gq = mock.patch.object(ai, 'GROQ_URL', f'http://127.0.0.1:{server.server_port}/v1/chat/completions')
+        patch_nv.start()
+        patch_gq.start()
+        self.addCleanup(patch_nv.stop)
+        self.addCleanup(patch_gq.stop)
         return calls
 
     def test_slow_answer_within_timeout_is_accepted(self):
@@ -75,7 +78,7 @@ class SlowAiTests(unittest.TestCase):
     def test_answer_has_large_token_budget_and_flags_truncation(self):
         calls = self.serve(lambda n, b: (0, 'Texto que foi cortado no mei', 'length'))
         out = asyncio.run(ai.answer('me conta uma curiosidade'))
-        self.assertGreaterEqual(calls[0]['max_tokens'], 1000)
+        self.assertGreaterEqual(calls[0].get('max_completion_tokens', calls[0].get('max_tokens', 0)), 1000)
         self.assertIn('Texto que foi cortado no mei', out)
         self.assertIn('continue', out)
 
@@ -88,7 +91,7 @@ class SlowAiTests(unittest.TestCase):
         calls = self.serve(lambda n, b: (0, '{"type": "ch', 'length') if n == 1 else (0, full, 'stop'))
         result = asyncio.run(ai.interpret_message('olá'))
         self.assertEqual(result['type'], 'chat')
-        self.assertEqual([c['max_tokens'] for c in calls], [700, 1400])
+        self.assertEqual([c.get('max_completion_tokens', c.get('max_tokens')) for c in calls], [1024, 2048])
 
     def test_timeout_retries_once_then_reports_error(self):
         calls = self.serve(lambda n, b: (2.5, 'tarde demais', 'stop'))

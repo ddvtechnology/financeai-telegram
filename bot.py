@@ -14,7 +14,6 @@ import secrets
 import sqlite3
 import tempfile
 import time
-import unicodedata
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
@@ -26,11 +25,14 @@ from telegram.ext import (ApplicationBuilder, CallbackQueryHandler,
 import ai
 import battery
 import db
-import importar
+import forms
 import quick
 import when
 from config import (BASE, BATTERY_ALERTS, BATTERY_FULL_ALERT, BATTERY_LEVELS, MORNING_HOUR,
                     MODELS, OWNER_ID, TOKEN, TZ, TZ_NAME)
+from queries import (asks_battery, asks_debts, asks_history, direct_db_answer,
+                     extract_date_period, extract_target_month, format_period_bills,
+                     looks_financial, normalized)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 # httpx registra a URL completa das requisições, que contém o token do bot: mantém só avisos/erros.
@@ -54,7 +56,7 @@ def setup_file_logging(log_dir=None):
     root.addHandler(handler)
     return log_file
 
-HELP = '''FinanceAI — seu assistente financeiro pessoal
+HELP = '''FinanceAI — Agente Financeiro Inteligente
 
 Converse normalmente, como falaria com uma pessoa. Exemplos:
 • Gastei R$ 45,90 no almoço.
@@ -62,15 +64,15 @@ Converse normalmente, como falaria com uma pessoa. Exemplos:
 • Tenho uma conta de luz de R$ 120 para pagar dia 28.
 • Paguei R$ 100 do aluguel.
 • Me lembra de pagar o aluguel dia 28 às 9h.
-• Quanto gastei este mês?
-• Quais contas ainda faltam pagar?
-• Me ajude a organizar meu orçamento.
+• Quanto tenho pra pagar na primeira quinzena de dezembro?
+• Posso parcelar R$ 300 em 3x?
+• Analise meu planejamento do mês.
 
-Antes de salvar receita, despesa, conta, pagamento ou lembrete, vou mostrar os dados e pedir sua confirmação. Nada é registrado sem você tocar em Confirmar.
+Antes de salvar receita, despesa, conta, pagamento ou lembrete, mostro o resumo e peço sua confirmação. Nada é registrado sem você tocar em Confirmar.
 
-Use os poucos botões abaixo como atalhos; o restante pode ser escrito em linguagem natural.
+Use os botões abaixo como atalhos ou escreva naturalmente (você também pode enviar fotos e PDFs de comprovantes e boletos).
 
-Importante: o saldo é calculado com os registros deste bot, não é o saldo real de uma conta bancária. O bot não faz PIX nem pagamentos reais.'''
+Importante: o saldo é calculado com os registros locais no SQLite (não é conta bancária e o bot não faz PIX nem transferências).'''
 
 
 def allowed(update):
@@ -165,26 +167,6 @@ def main_keyboard():
             [KeyboardButton('🧭 Planejamento'), KeyboardButton('🛠️ Menu e Opções')],
         ], resize_keyboard=True, is_persistent=True,
         input_field_placeholder='Converse ou toque em um botão abaixo...'
-    )
-
-
-def normalized(text):
-    text = unicodedata.normalize('NFKD', str(text or '')).encode('ascii', 'ignore').decode('ascii')
-    return re.sub(r'[^a-z0-9]+', ' ', text.lower()).strip()
-
-
-def asks_battery(text):
-    """Pergunta curta sobre a bateria do celular (ex.: 'qual a bateria?'), sem cara de gasto."""
-    words = normalized(text).split()
-    return 'bateria' in words and len(words) <= 6 and not looks_financial(text)
-
-
-def looks_financial(text):
-    plain = normalized(text)
-    return bool(
-        re.search(r'\b(gastei|gasto|despesa|comprei|paguei|pagamento|quitei|recebi|ganhei|salario|renda|receita|conta a pagar|contas a pagar|vencimento|vence|divida|dividas|saldo|relatorio|historico|planejamento|orcamento|lembrete|lembr\w*|avis\w*|alarme|notifi\w*|boleto|fatura|cartao|aluguel|supermercado|mercado|alimentacao|transporte|juros|financiamento)\b', plain)
-        or re.search(r'R\$', text, re.I)
-        or re.search(r'\b\d+[,.]\d{2}\b', text)
     )
 
 
@@ -362,8 +344,26 @@ async def debt_add(update, context):
 
 async def debt_list(update, context, month=None):
     if not await guard(update): return
-    all_debts = db.get_debts()
-    if not all_debts:
+    cur_m = db.now().strftime('%Y-%m')
+    next_m = db.next_month(cur_m)
+    has_rec = bool(db.get_recurring(active_only=True))
+
+    # Garante que as contas fixas do mês atual já existam em `debts` (e do próximo mês quando consultado)
+    db.ensure_month_debts(cur_m)
+    if month in (next_m, 'all') and has_rec:
+        db.ensure_month_debts(next_m)
+
+    cur_items = db.project_month_debts(cur_m, include_overdue=True)
+    month_set = set(db.get_debt_months())
+    if cur_items:
+        month_set.add(cur_m)
+    if has_rec:
+        month_set.add(next_m)
+    if month and month != 'all':
+        month_set.add(month)
+    months = sorted(month_set)
+
+    if not months:
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton('➕ Nova conta a pagar', callback_data='mn:new_debt'),
              InlineKeyboardButton('🔢 Dívida parcelada', callback_data='mn:new_installment')],
@@ -371,56 +371,94 @@ async def debt_list(update, context, month=None):
         ])
         await say(update, '🎉 Parabéns! Nenhuma conta ou dívida em aberto no momento.', keyboard=kb)
         return
-    months = db.get_debt_months()
-    cur_m = db.now().strftime('%Y-%m')
+
     if month is None:
-        active_month = cur_m if cur_m in months else (months[0] if months else None)
+        active_month = cur_m if cur_items else months[0]
     elif month == 'all':
         active_month = None
     else:
         active_month = month
-    debts = db.get_debts(month=active_month) if active_month else all_debts
-    if not debts and active_month:
-        debts = all_debts
-        active_month = None
 
-    total_all = sum(d['original_amount'] - d['paid_amount'] for d in all_debts)
-    total_month_flow = sum(db.monthly_due_amount(d) for d in debts)
-    head_label = f'{active_month[5:]}/{active_month[:4]}' if active_month else 'TODAS OS MESES'
-    lines = [f'📅 <b>CONTAS E DÍVIDAS EM ABERTO ({head_label}):</b>\n']
-    last_m_hdr = None
-    for d in debts[:40]:
-        d_m = d['due_date'][:7]
-        if active_month is None and d_m != last_m_hdr:
-            last_m_hdr = d_m
-            lines.append(f'🗓 <b>── Mês {d_m[5:]}/{d_m[:4]} ──</b>')
-        rem = d["original_amount"] - d["paid_amount"]
-        m_amt = db.monthly_due_amount(d)
-        due_br = db.short_date(d["due_date"])
-        title = html.escape(str(d["title"]))
-        if m_amt < rem:
-            lines.append(
-                f'📌 <b>#{d["id"]} {title}</b>\n'
-                f'   No mês: <code>{html.escape(db.brl(m_amt))}</code> <i>(Saldo total: {html.escape(db.brl(rem))})</i> | 🗓 Vencimento: <code>{due_br}</code>\n'
-            )
-        else:
-            lines.append(f'📌 <b>#{d["id"]} {title}</b>\n   Restante: <code>{html.escape(db.brl(rem))}</code> | 🗓 Vencimento: <code>{due_br}</code>\n')
-    if len(debts) > 40:
-        lines.append(f'... e mais {len(debts) - 40} contas.\n')
+    if active_month == next_m and has_rec:
+        db.ensure_month_debts(next_m)
+
+    if active_month:
+        items = db.project_month_debts(active_month, include_overdue=(active_month == cur_m))
+        if not items and month is None and len(months) > 1:
+            active_month = None
+    if active_month is None:
+        items = []
+        seen_ids = set()
+        for m_str in months:
+            for it in db.project_month_debts(m_str, include_overdue=(m_str == cur_m)):
+                if it['id'] is not None and not it['projected']:
+                    if it['id'] in seen_ids:
+                        continue
+                    seen_ids.add(it['id'])
+                items.append(it)
+
+    all_open = db.get_debts(open_only=True)
+    total_all = sum(d['original_amount'] - d['paid_amount'] for d in all_open)
+    total_month_flow = sum(it['monthly_due'] for it in items)
+    head_label = f'{active_month[5:]}/{active_month[:4]}' if active_month else 'TODOS OS MESES'
+    lines = [f'📅 <b>CONTAS A PAGAR ({head_label}) — fixas + parcelas:</b>\n']
+
+    if not items:
+        lines.append(f'🎉 Nenhuma conta a pagar em <b>{head_label}</b>.\n')
+    else:
+        last_m_hdr = None
+        for it in items[:45]:
+            d_m = it['due_date'][:7]
+            if active_month is None and d_m != last_m_hdr:
+                last_m_hdr = d_m
+                lines.append(f'🗓 <b>── Mês {d_m[5:]}/{d_m[:4]} ──</b>')
+            rem = it['remaining']
+            m_amt = it['monthly_due']
+            due_br = db.short_date(it['due_date'])
+            title = html.escape(str(it['title']))
+            is_fixed = bool(it.get('recurring_id'))
+            if it['projected'] and it['id'] is None:
+                badge = '🔁'
+                id_tag = '<i>(fixa prevista)</i>'
+            elif it['projected']:
+                badge = '🔁'
+                id_tag = f'<b>#{it["id"]}</b> <i>(prevista)</i>'
+            elif is_fixed:
+                badge = '🔁'
+                id_tag = f'<b>#{it["id"]}</b>'
+            else:
+                badge = '📌'
+                id_tag = f'<b>#{it["id"]}</b>'
+
+            if m_amt < rem:
+                lines.append(
+                    f'{badge} {id_tag} <b>{title}</b>\n'
+                    f'   No mês: <code>{html.escape(db.brl(m_amt))}</code> <i>(Saldo total: {html.escape(db.brl(rem))})</i> | 🗓 <code>{due_br}</code>\n'
+                )
+            else:
+                lines.append(f'{badge} {id_tag} <b>{title}</b>\n   Valor: <code>{html.escape(db.brl(m_amt))}</code> | 🗓 <code>{due_br}</code>\n')
+        if len(items) > 45:
+            lines.append(f'... e mais {len(items) - 45} contas.\n')
+
     if active_month:
         lines.append(f'📆 <b>Total a pagar em {head_label}:</b> <code>{html.escape(db.brl(total_month_flow))}</code>')
     else:
-        lines.append(f'📆 <b>Soma das parcelas listadas:</b> <code>{html.escape(db.brl(total_month_flow))}</code>')
-    lines.append(f'💳 <b>Saldo devedor total (todos os meses):</b> <code>{html.escape(db.brl(total_all))}</code>')
+        lines.append(f'📆 <b>Total listado (fixas + parcelas):</b> <code>{html.escape(db.brl(total_month_flow))}</code>')
+    if total_all > 0:
+        lines.append(f'💳 <b>Saldo devedor cadastrado em aberto:</b> <code>{html.escape(db.brl(total_all))}</code>')
 
-    filter_row = []
-    for m_str in months[:3]:
-        m_br = f'{m_str[5:]}/{m_str[:4]}'
-        mark = '🔘 ' if active_month == m_str else '📅 '
-        filter_row.append(InlineKeyboardButton(f'{mark}{m_br}', callback_data=f'mn:debts:{m_str}'))
+    display_months = list(months[:3])
+    if active_month and active_month not in display_months:
+        display_months = sorted(set(display_months[:2] + [active_month]))
+    filter_row = [
+        InlineKeyboardButton(
+            f'{"🔘 " if active_month == m_str else "📅 "}{m_str[5:]}/{m_str[:4]}',
+            callback_data=f'mn:debts:{m_str}',
+        )
+        for m_str in display_months
+    ]
     if len(months) > 1:
-        mark_all = '🔘 ' if active_month is None else '📋 '
-        filter_row.append(InlineKeyboardButton(f'{mark_all}Todas', callback_data='mn:debts:all'))
+        filter_row.append(InlineKeyboardButton(f'{"🔘 " if active_month is None else "📋 "}Todas', callback_data='mn:debts:all'))
 
     rows_kb = []
     if filter_row:
@@ -433,7 +471,8 @@ async def debt_list(update, context, month=None):
          InlineKeyboardButton('🔢 Dívida parcelada', callback_data='mn:new_installment')],
         [InlineKeyboardButton('✏️ Editar data/valor', callback_data='mn:editdebt_list:0'),
          InlineKeyboardButton('🗑️ Excluir conta', callback_data='mn:deldebt_list:0')],
-        [InlineKeyboardButton('🔁 Contas fixas', callback_data='mn:rec_list')],
+        [InlineKeyboardButton('🔁 Contas fixas', callback_data='mn:rec_list'),
+         InlineKeyboardButton('🧭 Planejamento', callback_data=f'mn:plan:{active_month or cur_m}')],
     ])
     await say(update, '\n'.join(lines), keyboard=InlineKeyboardMarkup(rows_kb), parse_mode='HTML')
 
@@ -531,279 +570,6 @@ async def payment_callback(update, context):
             reply_markup=next_kb,
         )
     except ValueError as exc:await q.edit_message_text(f'Não registrado: {exc}')
-
-
-def asks_history(text):
-    """'últimas despesas/receitas/movimentações' → lista real do banco (com datas), nunca resposta da IA."""
-    plain = normalized(text)
-    m = re.fullmatch(r'(?:quais (?:sao|foram) )?(?:as |os |meus |minhas )*(?:ultimas?|ultimos?|recentes?) (?:\w+ )?'
-                     r'(despesas?|gastos?|receitas?|entradas?|movimentacoes|lancamentos|transacoes)'
-                     r'(?: registrad[oa]s?| recentes?)?(?: com (?:as )?datas?)?', plain)
-    if not m:
-        return None
-    word = m.group(1)
-    if word.startswith(('despesa', 'gasto')):
-        return 'despesa'
-    if word.startswith(('receita', 'entrada')):
-        return 'receita'
-    return 'todas'
-
-
-def _parse_simulation_request(text):
-    """Extrai (amount_cents, installments, first_due_iso) de frases como
-    'Posso gastar 150 hoje?', 'Posso parcelar 300 em 3x dia 20?', 'Simular 200 em 2x 15/12'."""
-    raw = str(text or '').strip()
-    plain = normalized(raw)
-    if not re.search(r'\b(posso\s+(?:gastar|comprar|pagar|parcelar)|se\s+(?:eu\s+)?(?:gastar|comprar|parcelar)|simul\w*)\b', plain):
-        return None
-    # Procura número de parcelas (ex.: "3x", "em 3 vezes", "em 3 parcelas")
-    installments = 1
-    m_inst = re.search(r'\b(\d{1,2})\s*(?:x|vezes|parcelas?)\b', plain)
-    rest = raw
-    if m_inst:
-        installments = max(1, min(48, int(m_inst.group(1))))
-        rest = re.sub(r'\b(?:em\s+)?\d{1,2}\s*(?:x|vezes|parcelas?)\b', ' ', rest, count=1, flags=re.I)
-
-    # Procura data explícita opcional (DD/MM/AAAA, DD/MM ou "dia NN")
-    first_due = None
-    m_dt = re.search(r'\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b', rest)
-    if m_dt:
-        yr_s = m_dt.group(3) or str(db.now().year)
-        try:
-            first_due = db.parse_date(f'{int(m_dt.group(1)):02d}/{int(m_dt.group(2)):02d}/{yr_s}')
-            rest = (rest[:m_dt.start()] + ' ' + rest[m_dt.end():]).strip()
-        except ValueError:
-            first_due = None
-    else:
-        m_day = re.search(r'\bdia\s+(\d{1,2})\b', rest, re.I)
-        if m_day:
-            d_n = int(m_day.group(1))
-            if 1 <= d_n <= 30:
-                today = db.now().date()
-                cand_m = today.strftime('%Y-%m') if d_n >= today.day else db.next_month(today.strftime('%Y-%m'))
-                first_due = f'{cand_m}-{d_n:02d}'
-                rest = (rest[:m_day.start()] + ' ' + rest[m_day.end():]).strip()
-
-    # Procura valor monetário
-    m_amt = re.search(r'(?:r\$\s*)?(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[,.]\d{1,2})?)', rest, re.I)
-    if not m_amt:
-        return None
-    try:
-        amount_cents = db.money_to_cents(m_amt.group(1))
-    except ValueError:
-        return None
-    return amount_cents, installments, first_due
-
-
-def _format_simulation_result(sim):
-    total_br = db.brl(sim['total_cents'])
-    if sim['installments'] > 1:
-        part_br = db.brl(sim['parts'][0][1])
-        head = f'🧮 *SIMULAÇÃO: {total_br} em {sim["installments"]}x de ~{part_br}*'
-    else:
-        head = f'🧮 *SIMULAÇÃO: Gasto à vista de {total_br}*'
-    if sim['safe']:
-        verdict = '✅ *Resultado:* CABE no seu fluxo cronológico sem deixar nenhum dia negativo nos próximos 4 meses!'
-    elif not sim['worsens_shortage']:
-        verdict = '⚠️ *Resultado:* O gasto não piora a falta de caixa já existente, mas seu fluxo já está apertado.'
-    else:
-        verdict = '🚨 *Resultado: ATENÇÃO!* Esse gasto deixa (ou aprofunda) o caixa NEGATIVO no meio do mês!'
-
-    lines = [head, verdict, '']
-    for m in sim['months']:
-        m_br = f'{m["month"][5:]}/{m["month"][:4]}'
-        flag = '🚨' if m['after_shortage'] > 0 else '✅'
-        lines.append(
-            f'{flag} *{m_br}:* menor saldo `{db.brl(m["after_min"])}` em `{db.short_date(m["after_min_date"])[:5]}` '
-            f'*(antes: {db.brl(m["before_min"])})* | final: `{db.brl(m["after_closing"])}`'
-        )
-    lines.append('\n*(Simulação baseada apenas em contas comprometidas + receitas previstas; nenhum lançamento foi feito.)*')
-    return '\n'.join(lines)
-
-
-def _format_day_transactions(day_iso, kind=None):
-    rows = db.get_transactions_by_date(day_iso, kind=kind)
-    day_br = db.short_date(day_iso)
-    if not rows:
-        lbl = 'pagamentos/despesas' if kind == 'despesa' else ('receitas' if kind == 'receita' else 'movimentações')
-        return f'📅 *{day_br}*: nenhuma {lbl} registrada no banco nessa data.'
-    title = (f'📅 *DESPESAS/PAGAMENTOS EM {day_br}:*' if kind == 'despesa'
-             else f'📅 *RECEITAS EM {day_br}:*' if kind == 'receita'
-             else f'📅 *MOVIMENTAÇÕES EM {day_br}:*')
-    lines = [title, '']
-    tot_in = 0
-    tot_out = 0
-    for t in rows:
-        emoji = '➕' if t['kind'] == 'receita' else '➖'
-        if t['kind'] == 'receita':
-            tot_in += t['amount']
-        else:
-            tot_out += t['amount']
-        lines.append(f'{emoji} *#{t["id"]}* `{db.brl(t["amount"])}` | {t["category"]} — {t["description"]}')
-    lines.append('')
-    if kind != 'despesa' and tot_in:
-        lines.append(f'🟢 *Total recebido:* `{db.brl(tot_in)}`')
-    if kind != 'receita' and tot_out:
-        lines.append(f'🔴 *Total gasto/pago:* `{db.brl(tot_out)}`')
-    return '\n'.join(lines)
-
-
-def direct_db_answer(text, bot_data=None):
-    """Responde consultas diretas pelo SQLite (última receita/despesa, gastos de hoje/mês e
-    extratos por data específica como 'Somente dia 09/11' ou 'oq paguei nesse dia'), sem IA."""
-    raw = str(text or '').strip()
-    plain = normalized(raw)
-    if len(plain) > 120:
-        return None
-
-    # 1. Última receita / última despesa / último lançamento
-    m_last = re.fullmatch(
-        r'(?:qual (?:foi |e )?(?:a |o )?(?:minha |meu )?)?(?:ultima|ultimo)\s+'
-        r'(receita|receira|entrada|despesa|gasto|lancamento|movimentacao|transacao)(?:\s+registrad[oa])?',
-        plain,
-    )
-    if m_last:
-        w = m_last.group(1)
-        kind = 'receita' if w in ('receita', 'receira', 'entrada') else ('despesa' if w in ('despesa', 'gasto') else None)
-        sql = 'SELECT * FROM transactions' + (' WHERE kind=?' if kind else '') + ' ORDER BY substr(occurred_at,1,10) DESC, id DESC LIMIT 1'
-        with db.conn() as c:
-            row = c.execute(sql, (kind,) if kind else ()).fetchone()
-        label = 'receita' if kind == 'receita' else ('despesa' if kind == 'despesa' else 'movimentação')
-        if not row:
-            return f'📭 Nenhuma {label} registrada no banco até o momento.'
-        emoji = '➕' if row['kind'] == 'receita' else '➖'
-        return (
-            f'💰 *Última {label} registrada no banco:*\n'
-            f'{emoji} *#{row["id"]}* {db.short_date(row["occurred_at"])} — `{db.brl(row["amount"])}`\n'
-            f'🏷️ {row["category"]} — {row["description"]}'
-        )
-
-    # 2. Quanto gastei / recebi hoje, ontem ou este mês (com filtro opcional)
-    m_sum = re.fullmatch(
-        r'quanto\s+(?:eu\s+)?(gastei|paguei|recebi|ganhei)\s+'
-        r'(?:com\s+(.+?)\s+)?'
-        r'(hoje|ontem|este mes|esse mes|neste mes|nesse mes|no mes)',
-        plain,
-    )
-    if not m_sum:
-        m_sum = re.fullmatch(
-            r'quanto\s+(?:eu\s+)?(gastei|paguei|recebi|ganhei)\s+'
-            r'(hoje|ontem|este mes|esse mes|neste mes|nesse mes|no mes)(?:\s+com\s+(.+))?',
-            plain,
-        )
-        if m_sum:
-            verb, period, term = m_sum.group(1), m_sum.group(2), m_sum.group(3)
-        else:
-            verb = period = term = None
-    else:
-        verb, term, period = m_sum.group(1), m_sum.group(2), m_sum.group(3)
-
-    if verb and period:
-        kind = 'receita' if verb in ('recebi', 'ganhei') else 'despesa'
-        today = db.now().date()
-        if period == 'hoje':
-            prefix = today.isoformat()
-            p_label = f'hoje ({db.short_date(prefix)})'
-        elif period == 'ontem':
-            prefix = (today - timedelta(days=1)).isoformat()
-            p_label = f'ontem ({db.short_date(prefix)})'
-        else:
-            prefix = today.strftime('%Y-%m')
-            p_label = f'em {prefix[5:]}/{prefix[:4]}'
-        with db.conn() as c:
-            rows = c.execute(
-                'SELECT amount, category, description FROM transactions WHERE kind=? AND occurred_at LIKE ?',
-                (kind, prefix + '%'),
-            ).fetchall()
-        if term:
-            t_norm = normalized(term)
-            rows = [r for r in rows if t_norm in normalized(r['category']) or t_norm in normalized(r['description'])]
-        total_amt = sum(int(r['amount']) for r in rows)
-        cnt = len(rows)
-        verb_lbl = 'recebeu' if kind == 'receita' else 'gastou'
-        term_lbl = f' com *{term.strip()}*' if term else ''
-        return f'📊 Você {verb_lbl}{term_lbl} {p_label}: `{db.brl(total_amt)}` ({cnt} lançamento(s)).'
-
-    # 3. Consulta de movimentações em data específica ("Somente dia 09/11", "o que paguei dia 09/11", "o que paguei nesse dia")
-    has_money = bool(re.search(r'r\$|\b\d+[,.]\d{2}\b|\breais\b', raw, re.I))
-    has_create_intent = bool(re.search(r'\b(lembr\w*|avise|alarme|tenho uma conta|conta a pagar|vence|vencimento|cadastrar|adicionar|parcelar)\b', plain))
-    if not has_money and not has_create_intent:
-        day_iso = None
-        m_dt = re.search(r'\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b', raw)
-        is_date_query = bool(
-            re.search(r'\b(somente|so|apenas|extrato|historico|movimentac\w*|lancament\w*|gast\w*|pagu\w*|paguei|receb\w*|despes\w*|receit\w*|quero saber|o que|oq|quais|ver|mostrar|mostra)\b', plain)
-            or re.fullmatch(r'(?:dia\s+)?\d{1,2}\s+\d{1,2}(?:\s+\d{4})?', plain)
-        )
-        if m_dt and is_date_query:
-            yr_s = m_dt.group(3) or str(db.now().year)
-            try:
-                day_iso = db.parse_date(f'{int(m_dt.group(1)):02d}/{int(m_dt.group(2)):02d}/{yr_s}')
-            except ValueError:
-                day_iso = None
-        elif re.search(r'\b(nesse dia|naquele dia|desse dia|daquele dia|nesta data|nessa data)\b', plain) and bot_data:
-            saved = bot_data.get('last_queried_date')
-            if saved and db.now().timestamp() - saved[1] <= 600:
-                day_iso = saved[0]
-        elif re.search(r'\b(o que|oq|quais)\s+(?:eu\s+)?(?:paguei|gastei|recebi|movimentei|lancei)\s+(hoje|ontem)\b', plain):
-            m_rel = re.search(r'\b(hoje|ontem)\b', plain)
-            today = db.now().date()
-            day_iso = today.isoformat() if m_rel.group(1) == 'hoje' else (today - timedelta(days=1)).isoformat()
-
-        if day_iso:
-            if bot_data is not None:
-                bot_data['last_queried_date'] = (day_iso, db.now().timestamp())
-            kind = None
-            if re.search(r'\b(paguei|gastei|despes\w*|gast\w*|pagament\w*)\b', plain) and not re.search(r'\b(receb\w*|receit\w*)\b', plain):
-                kind = 'despesa'
-            elif re.search(r'\b(receb\w*|receit\w*|entrad\w*)\b', plain) and not re.search(r'\b(paguei|gastei|despes\w*|gast\w*)\b', plain):
-                kind = 'receita'
-            return _format_day_transactions(day_iso, kind=kind)
-
-    # 4. Pergunta direta se uma conta já foi paga no mês ("já paguei o celular?", "já foi pago a conta do celular esse mês?")
-    m_paid = re.search(
-        r'(?:ja\s+(?:foi\s+pag[oa]|paguei|esta\s+pag[oa]|consta\s+como\s+pag[oa])|foi\s+pag[oa])\s+(?:a\s+|o\s+)?(?:conta\s+(?:de|do|da)\s+)?(.+?)(?:\s+(?:este|esse|neste|nesse|no)\s+mes)?$',
-        plain,
-    )
-    if m_paid and not has_money:
-        term = re.sub(r'^(?:de|do|da|a|o)\s+', '', m_paid.group(1).strip())
-        if 3 <= len(term) <= 45:
-            cur_m = db.now().strftime('%Y-%m')
-            cur_br = f'{cur_m[5:]}/{cur_m[:4]}'
-            with db.conn() as c:
-                all_month_debts = [dict(r) for r in c.execute(
-                    '''SELECT d.*, MAX(dp.paid_at) AS paid_at
-                       FROM debts d LEFT JOIN debt_payments dp ON dp.debt_id = d.id
-                       WHERE substr(d.due_date,1,7)=? OR substr(dp.paid_at,1,7)=?
-                       GROUP BY d.id ORDER BY d.due_date, d.id''',
-                    (cur_m, cur_m),
-                )]
-                month_txs = [dict(r) for r in c.execute(
-                    "SELECT * FROM transactions WHERE kind='despesa' AND substr(occurred_at,1,7)=? ORDER BY occurred_at DESC",
-                    (cur_m,),
-                )]
-            matched_debts = [d for d in all_month_debts if term in normalized(d['title'])]
-            matched_txs = [t for t in month_txs if term in normalized(t['description']) or term in normalized(t['category'])]
-            if matched_debts or matched_txs:
-                lines = [f'🔎 *Status de "{term}" em {cur_br}:*\n']
-                for d in matched_debts:
-                    rem = d['original_amount'] - d['paid_amount']
-                    if rem <= 0:
-                        dt_p = db.short_date(d['paid_at']) if d.get('paid_at') else db.short_date(d['due_date'])
-                        lines.append(f'✅ *PAGA* — #{d["id"]} {d["title"]} (`{db.brl(d["original_amount"])}`, paga em `{dt_p}`)')
-                    else:
-                        lines.append(f'⏳ *EM ABERTO* — #{d["id"]} {d["title"]} (falta `{db.brl(db.monthly_due_amount(d))}`, vence `{db.short_date(d["due_date"])}`)')
-                if not matched_debts:
-                    for t in matched_txs[:5]:
-                        lines.append(f'✅ *PAGO* — #{t["id"]} {db.short_date(t["occurred_at"])} `{db.brl(t["amount"])}` | {t["category"]} — {t["description"]}')
-                return '\n'.join(lines)
-
-    # 5. Simulador determinístico ("Posso gastar 150 hoje?", "Posso parcelar 300 em 3x?")
-    sim_req = _parse_simulation_request(raw)
-    if sim_req:
-        amt_c, inst_n, first_d = sim_req
-        sim = db.simulate_purchase(amt_c, installments=inst_n, first_due_iso=first_d)
-        return _format_simulation_result(sim)
-    return None
 
 
 async def history(update, context, kind=None, page=0):
@@ -914,8 +680,8 @@ async def plan(update, context, month=None):
         f'• *2ª Quinzena (dias 16 a 31):* `{db.brl(cp["q2_total"])}` ({len(cp["q2_items"])} contas)',
     ]
     if cp['projected_fixed_total'] > 0:
-        detail_lines.append(f'  ↳ *Parcelas já lançadas em {m_br}:* `{db.brl(cp["registered_total"])}`')
-        detail_lines.append(f'  ↳ *Contas fixas + Perfumes/Roupas do mês:* `{db.brl(cp["projected_fixed_total"])}`')
+        detail_lines.append(f'  ↳ *Contas já lançadas em {m_br}:* `{db.brl(cp["registered_total"])}`')
+        detail_lines.append(f'  ↳ *Contas fixas/recorrentes previstas:* `{db.brl(cp["projected_fixed_total"])}`')
     detail_lines.append(f'• *Total de contas em {m_br}:* `{db.brl(cp["flow_total"])}`')
 
     # Bloco cronológico intrames (ponto crítico antes dos recebimentos)
@@ -994,7 +760,7 @@ async def plan(update, context, month=None):
         *var_lines,
     ]
 
-    plan_months = sorted({cp['start_m'], *debt_months[:3]})[:3]
+    plan_months = sorted({cp['start_m'], db.next_month(cp['start_m']), *debt_months[:3]})[:3]
     m_buttons = [
         InlineKeyboardButton(f'{"🔘 " if m == target_m else "📅 "}{m[5:]}/{m[:4]}', callback_data=f'mn:plan:{m}')
         for m in plan_months
@@ -1129,9 +895,9 @@ def mode_keyboard():
     gemini_icon = '🔘 ' if current == 'gemini' else ''
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f'{auto_icon}⚡ Automático (Recomendado)', callback_data='mode:auto')],
-        [InlineKeyboardButton(f'{rapido_icon}🚀 Rápido (Lightning - 30B)', callback_data='mode:rapido')],
-        [InlineKeyboardButton(f'{avancado_icon}🧠 Avançado (Ultra - 550B)', callback_data='mode:avancado')],
-        [InlineKeyboardButton(f'{gemini_icon}✨ Gemini (Google)', callback_data='mode:gemini')],
+        [InlineKeyboardButton(f'{rapido_icon}🚀 Rápido (Groq — GPT-OSS 120B)', callback_data='mode:rapido')],
+        [InlineKeyboardButton(f'{avancado_icon}🧠 Avançado (NVIDIA Ultra 550B)', callback_data='mode:avancado')],
+        [InlineKeyboardButton(f'{gemini_icon}✨ Gemini 3.5 Flash Lite', callback_data='mode:gemini')],
     ])
 
 
@@ -1257,27 +1023,36 @@ async def expected_income_list(update, context):
 
 def menu_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton('💳 Pagar conta em aberto', callback_data='mn:paylist:0'),
-         InlineKeyboardButton('🔢 Dívida parcelada', callback_data='mn:new_installment')],
-        [InlineKeyboardButton('✏️ Editar conta (data/valor)', callback_data='mn:editdebt_list:0'),
-         InlineKeyboardButton('🗑️ Excluir conta', callback_data='mn:deldebt_list:0')],
-        [InlineKeyboardButton('🔁 Contas fixas', callback_data='mn:rec_list'),
-         InlineKeyboardButton('🟢 Receitas fixas', callback_data='mn:inc_list')],
-        [InlineKeyboardButton('📥 Receitas a receber', callback_data='mn:exp_list'),
-         InlineKeyboardButton('🧮 Simular gasto', callback_data='mn:sim_spend')],
-        [InlineKeyboardButton('🎯 Conferir saldo real', callback_data='mn:reconcile'),
+        [InlineKeyboardButton('🟢 Receitas fixas', callback_data='mn:inc_list'),
+         InlineKeyboardButton('📥 Receitas a receber', callback_data='mn:exp_list')],
+        [InlineKeyboardButton('🧮 Simular gasto', callback_data='mn:sim_spend'),
          InlineKeyboardButton('🎯 Meta gastos avulsos', callback_data='mn:set_budget')],
-        [InlineKeyboardButton('⏰ Lembretes', callback_data='mn:rem_list'),
-         InlineKeyboardButton('✏️ Editar lançamento', callback_data='mn:txedit_list')],
-        [InlineKeyboardButton('📜 Apagar/Estornar lançamento', callback_data='mn:txdel_list'),
-         InlineKeyboardButton('📊 Relatório + CSV', callback_data='mn:report')],
+        [InlineKeyboardButton('🎯 Conferir saldo real', callback_data='mn:reconcile'),
+         InlineKeyboardButton('🔢 Dívida parcelada', callback_data='mn:new_installment')],
         [InlineKeyboardButton('⚙️ Modelo de IA', callback_data='mn:mode'),
          InlineKeyboardButton('🗄️ Baixar Backup', callback_data='mn:backup')],
-        [InlineKeyboardButton('🕒 Relógio do Bot', callback_data='mn:clock'),
-         InlineKeyboardButton('🔋 Bateria do Celular', callback_data='mn:battery')],
+        [InlineKeyboardButton('🕒 Relógio', callback_data='mn:clock'),
+         InlineKeyboardButton('🔋 Bateria', callback_data='mn:battery')],
         [InlineKeyboardButton('🧹 Limpar memória IA', callback_data='mn:clear_chat'),
          InlineKeyboardButton('❓ Ajuda', callback_data='mn:help')],
     ])
+
+
+async def _send_paginated_debts(update, debts, page, title, btn_fn, list_cb, empty_msg):
+    if not debts:
+        await say(update, empty_msg)
+        return
+    per_page = 8
+    chunk = debts[page * per_page:(page + 1) * per_page]
+    buttons = [[btn_fn(d)] for d in chunk]
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton('⬅️ Anteriores', callback_data=f'{list_cb}:{page - 1}'))
+    if (page + 1) * per_page < len(debts):
+        nav.append(InlineKeyboardButton('Próximas ➡️', callback_data=f'{list_cb}:{page + 1}'))
+    if nav:
+        buttons.append(nav)
+    await say(update, title, keyboard=InlineKeyboardMarkup(buttons))
 
 
 async def menu_cmd(update, context):
@@ -1308,8 +1083,6 @@ async def menu_callback(update, context):
         await fixed_income_list(update, context)
     elif cmd == 'exp_list':
         await expected_income_list(update, context)
-    elif cmd == 'rem_list':
-        await reminder_list(update, context)
     elif cmd == 'report' or cmd == 'rep':
         await report(update, context, month=arg)
     elif cmd == 'repcsv':
@@ -1337,19 +1110,6 @@ async def menu_callback(update, context):
             update, context, action,
             f'Confira antes de registrar:\n\nTipo: Receita\nValor: {db.brl(inc["amount"])}\nCategoria: {inc["category"]}\nDescrição: {inc["title"]}\n\nPosso salvar no seu histórico financeiro?'
         )
-    elif cmd == 'qexp':
-        presets = {
-            'comb20': (2000, 'Transporte', 'Combustível'),
-        }
-        amount, cat, desc = presets.get(arg, (0, 'Outros', 'Despesa'))
-        if amount <= 0:
-            return
-        action = {'type': 'transaction', 'kind': 'despesa', 'amount': amount,
-                  'category': cat, 'description': desc, 'occurred_date': None}
-        await ask_action_confirmation(
-            update, context, action,
-            f'Confira antes de registrar:\n\nTipo: Despesa\nValor: {db.brl(amount)}\nCategoria: {cat}\nDescrição: {desc}\n\nPosso salvar no seu histórico financeiro?'
-        )
     elif cmd == 'mode':
         await mode_set(update, context)
     elif cmd == 'backup':
@@ -1365,29 +1125,19 @@ async def menu_callback(update, context):
         page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
         await history(update, context, kind, page=page)
     elif cmd == 'paylist':
-        page = int(arg or 0)
-        debts = db.get_debts()
-        if not debts:
-            await say(update, '🎉 Nenhuma conta em aberto para pagar.')
-            return
-        per_page = 8
-        chunk = debts[page * per_page:(page + 1) * per_page]
-        buttons = []
-        for d in chunk:
-            m_amt = db.monthly_due_amount(d)
-            due_br = db.short_date(d['due_date'])[:5]
-            buttons.append([InlineKeyboardButton(
-                f'💳 #{d["id"]} {d["title"][:22]} — {db.brl(m_amt)} ({due_br})',
-                callback_data=f'mn:paypick:{d["id"]}'
-            )])
-        nav = []
-        if page > 0:
-            nav.append(InlineKeyboardButton('⬅️ Anteriores', callback_data=f'mn:paylist:{page - 1}'))
-        if (page + 1) * per_page < len(debts):
-            nav.append(InlineKeyboardButton('Próximas ➡️', callback_data=f'mn:paylist:{page + 1}'))
-        if nav:
-            buttons.append(nav)
-        await say(update, '💳 *Selecione a conta que você pagou:*', keyboard=InlineKeyboardMarkup(buttons))
+        cur_m = db.now().strftime('%Y-%m')
+        db.ensure_month_debts(cur_m)
+        if db.now().day >= 25 or not db.get_debts(month=cur_m):
+            db.ensure_month_debts(db.next_month(cur_m))
+        await _send_paginated_debts(
+            update, db.get_debts(), int(arg or 0),
+            '💳 *Selecione a conta que você pagou:*',
+            lambda d: InlineKeyboardButton(
+                f'💳 #{d["id"]} {d["title"][:22]} — {db.brl(db.monthly_due_amount(d))} ({db.short_date(d["due_date"])[:5]})',
+                callback_data=f'mn:paypick:{d["id"]}',
+            ),
+            'mn:paylist', '🎉 Nenhuma conta em aberto para pagar.',
+        )
     elif cmd == 'paypick':
         debt_id = int(arg)
         d = next((row for row in db.get_debts() if row['id'] == debt_id), None)
@@ -1430,49 +1180,25 @@ async def menu_callback(update, context):
             f'Restante após registro: {db.brl(rem - amount)}'
         )
     elif cmd == 'deldebt_list':
-        page = int(arg or 0)
-        debts = db.get_debts()
-        if not debts:
-            await say(update, 'Não há contas em aberto para excluir.')
-            return
-        per_page = 8
-        chunk = debts[page * per_page:(page + 1) * per_page]
-        buttons = [
-            [InlineKeyboardButton(f'🗑️ #{d["id"]} {d["title"][:24]} ({db.brl(d["original_amount"] - d["paid_amount"])})',
-                                  callback_data=f'mn:deldebt:{d["id"]}')]
-            for d in chunk
-        ]
-        nav = []
-        if page > 0:
-            nav.append(InlineKeyboardButton('⬅️ Anteriores', callback_data=f'mn:deldebt_list:{page - 1}'))
-        if (page + 1) * per_page < len(debts):
-            nav.append(InlineKeyboardButton('Próximas ➡️', callback_data=f'mn:deldebt_list:{page + 1}'))
-        if nav:
-            buttons.append(nav)
-        await say(update, '🗑️ *Selecione a conta que deseja excluir:*', keyboard=InlineKeyboardMarkup(buttons))
+        await _send_paginated_debts(
+            update, db.get_debts(), int(arg or 0),
+            '🗑️ *Selecione a conta que deseja excluir:*',
+            lambda d: InlineKeyboardButton(
+                f'🗑️ #{d["id"]} {d["title"][:24]} ({db.brl(d["original_amount"] - d["paid_amount"])})',
+                callback_data=f'mn:deldebt:{d["id"]}',
+            ),
+            'mn:deldebt_list', 'Não há contas em aberto para excluir.',
+        )
     elif cmd == 'editdebt_list':
-        page = int(arg or 0)
-        debts = db.get_debts()
-        if not debts:
-            await say(update, 'Não há contas em aberto para editar.')
-            return
-        per_page = 8
-        chunk = debts[page * per_page:(page + 1) * per_page]
-        buttons = [
-            [InlineKeyboardButton(
+        await _send_paginated_debts(
+            update, db.get_debts(), int(arg or 0),
+            '✏️ *Selecione a conta para alterar a data ou valor:*',
+            lambda d: InlineKeyboardButton(
                 f'✏️ #{d["id"]} {d["title"][:22]} ({db.short_date(d["due_date"])[:5]})',
-                callback_data=f'mn:editpick:{d["id"]}'
-            )]
-            for d in chunk
-        ]
-        nav = []
-        if page > 0:
-            nav.append(InlineKeyboardButton('⬅️ Anteriores', callback_data=f'mn:editdebt_list:{page - 1}'))
-        if (page + 1) * per_page < len(debts):
-            nav.append(InlineKeyboardButton('Próximas ➡️', callback_data=f'mn:editdebt_list:{page + 1}'))
-        if nav:
-            buttons.append(nav)
-        await say(update, '✏️ *Selecione a conta para alterar a data ou valor:*', keyboard=InlineKeyboardMarkup(buttons))
+                callback_data=f'mn:editpick:{d["id"]}',
+            ),
+            'mn:editdebt_list', 'Não há contas em aberto para editar.',
+        )
     elif cmd == 'editpick':
         debt_id = int(arg)
         d = next((row for row in db.get_debts() if row['id'] == debt_id), None)
@@ -1703,14 +1429,6 @@ async def menu_callback(update, context):
                 f'Apagar este lançamento?\n\n#{tx["id"]} {tx["kind"].capitalize()} {db.brl(tx["amount"])}\n'
                 f'{tx["category"]} — {tx["description"]}'
             )
-    elif cmd == 'import_init':
-        action = {'type': 'import_initial'}
-        await ask_action_confirmation(
-            update, context, action,
-            '📥 Deseja carregar todos os seus dados iniciais configurados (receitas e pagamentos de 30/10/2026, '
-            'contas fixas mensais/semanais, faturas Shopee e cartões)?\n\n'
-            '⚠️ Isso limpará os dados antigos e deixará seu saldo inicial exatamente em R$ 2.446,19.'
-        )
     elif cmd == 'new_debt':
         context.application.bot_data.setdefault('edit_debt_state', {})[update.effective_user.id] = {
             'mode': 'new_debt',
@@ -1932,7 +1650,6 @@ async def _chat(update, context):
     if shortcut == normalized('➖ Registrar despesa'):
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton('💳 Pagar uma conta cadastrada', callback_data='mn:paylist:0')],
-            [InlineKeyboardButton('⛽ Combustível avulso (R$ 20,00)', callback_data='mn:qexp:comb20')],
         ])
         await say(
             update,
@@ -1973,479 +1690,10 @@ async def _chat(update, context):
         edit_states.pop(user_id, None)
         edit_state = None
     if edit_state:
-        if shortcut in {'cancelar', 'cancela', 'sair', 'parar', 'nao'}:
-            edit_states.pop(user_id, None)
-            await say(update, 'Operação cancelada.')
-            return
-        mode_state = edit_state.get('mode')
-        if mode_state == 'new_debt':
-            rest = prompt
-            m_dt = re.search(r'\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b', rest)
-            due_iso = None
-            if m_dt:
-                day_s, mon_s, yr_s = m_dt.group(1), m_dt.group(2), m_dt.group(3) or str(db.now().year)
-                try:
-                    due_iso = db.parse_date(f'{int(day_s):02d}/{int(mon_s):02d}/{yr_s}')
-                except ValueError as exc:
-                    await say(update, f'Data inválida: {exc}. Digite no formato DD/MM/AAAA.')
-                    return
-                rest = (rest[:m_dt.start()] + ' ' + rest[m_dt.end():]).strip()
-            amt_tokens = [t for t in rest.split() if re.search(r'\d', t)]
-            if due_iso and amt_tokens:
-                try:
-                    amt_str = amt_tokens[-1]
-                    amount = db.money_to_cents(amt_str)
-                    title = rest.replace(amt_str, '', 1).replace('R$', '').strip(' -–—')
-                    if title:
-                        edit_states.pop(user_id, None)
-                        action = {'type': 'debt', 'amount': amount, 'due_date': due_iso, 'title': title}
-                        await ask_action_confirmation(
-                            update, context, action,
-                            f'Confira a conta antes de salvar:\n\nConta: {title}\nValor: {db.brl(amount)}\nVencimento: {db.short_date(due_iso)}\n\nPosso adicionar à sua lista de contas a pagar?'
-                        )
-                        return
-                except ValueError:
-                    pass
-            edit_states.pop(user_id, None)
-            prompt = f'Tenho uma conta a pagar: {prompt}'
-        elif mode_state == 'new_rec':
-            rest = prompt
-            w_map = {'segunda': 0, 'terca': 1, 'terça': 1, 'quarta': 2, 'quinta': 3, 'sexta': 4, 'sabado': 5, 'sábado': 5, 'domingo': 6}
-            weekday_val = None
-            for w_word, w_idx in w_map.items():
-                if re.search(rf'\b{w_word}(?:-feira)?\b', rest, re.I):
-                    weekday_val = w_idx
-                    rest = re.sub(rf'\b(?:toda\s+)?{w_word}(?:-feira)?\b', ' ', rest, flags=re.I).strip()
-                    break
-            day_val = None
-            if weekday_val is None:
-                m_day = re.search(r'\b(?:todo\s+)?dia\s+(\d{1,2})\b', rest, re.I)
-                if m_day:
-                    day_val = int(m_day.group(1))
-                    rest = (rest[:m_day.start()] + ' ' + rest[m_day.end():]).strip()
-            num_tokens = [t for t in rest.split() if re.search(r'\d', t)]
-            if day_val is None and weekday_val is None and len(num_tokens) >= 2:
-                for tok in reversed(num_tokens):
-                    if re.fullmatch(r'\d{1,2}', tok) and 1 <= int(tok) <= 28:
-                        day_val = int(tok)
-                        rest = re.sub(rf'\b{tok}\b', ' ', rest, count=1).strip()
-                        num_tokens = [t for t in rest.split() if re.search(r'\d', t)]
-                        break
-            if (day_val is not None or weekday_val is not None) and num_tokens:
-                try:
-                    amt_str = num_tokens[-1]
-                    amount = db.money_to_cents(amt_str)
-                    title = rest.replace(amt_str, '', 1).replace('R$', '').strip(' -–—')
-                    if title:
-                        edit_states.pop(user_id, None)
-                        w_names = ('segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado', 'domingo')
-                        when_desc = f'toda {w_names[weekday_val]}' if weekday_val is not None else f'todo dia {day_val:02d}'
-                        action = {'type': 'recurring_add', 'title': title, 'amount': amount, 'day': day_val or 1, 'weekday': weekday_val}
-                        await ask_action_confirmation(
-                            update, context, action,
-                            f'Cadastrar nova conta fixa?\n\nConta: {title}\nValor: {db.brl(amount)}\nFrequência: {when_desc}'
-                        )
-                        return
-                except ValueError as exc:
-                    await say(update, f'Dados inválidos: {exc}')
-                    return
-            await say(update, 'Informe o nome, valor e o dia (1 a 28) ou dia da semana. Exemplo: `Faculdade 570,00 dia 10`')
-            return
-        elif mode_state == 'installment_title':
-            title = prompt.strip()
-            if not title:
-                await say(update, 'Informe o nome da dívida/compra (ex.: `Tênis Nike`).')
-                return
-            edit_state['mode'] = 'installment_amount'
-            edit_state['title'] = title
-            edit_state['updated_at'] = db.now().timestamp()
-            await say(
-                update,
-                f'📌 *{title}*\n\n'
-                'Qual é o **valor total** da compra?\n'
-                '• Exemplo: `100,00` ou `100`'
-            )
-            return
-        elif mode_state == 'installment_amount':
-            tokens = [t for t in prompt.split() if re.search(r'\d', t)]
-            val_token = tokens[-1] if tokens else prompt
-            try:
-                total_cents = db.money_to_cents(val_token)
-            except ValueError:
-                await say(update, 'Valor inválido. Digite o valor total (ex.: `100,00`):')
-                return
-            edit_state['mode'] = 'installment_count'
-            edit_state['total_amount'] = total_cents
-            edit_state['updated_at'] = db.now().timestamp()
-            await say(
-                update,
-                f'💰 *Total:* `{db.brl(total_cents)}`\n\n'
-                'Em **quantas parcelas** deseja dividir?\n'
-                '• Exemplo: `2`, `3`, `10`'
-            )
-            return
-        elif mode_state == 'installment_count':
-            m_count = re.search(r'\b(\d{1,2})\b', prompt)
-            if not m_count or int(m_count.group(1)) <= 0:
-                await say(update, 'Número de parcelas inválido. Digite quantas parcelas (ex.: `2` ou `3`):')
-                return
-            count = int(m_count.group(1))
-            if count > 48:
-                await say(update, 'O limite máximo é de 48 parcelas.')
-                return
-            total_cents = edit_state['total_amount']
-            base_part = total_cents // count
-            rem_part = total_cents % count
-            part_sample = base_part + (1 if rem_part > 0 else 0)
-            edit_state['mode'] = 'installment_due'
-            edit_state['count'] = count
-            edit_state['updated_at'] = db.now().timestamp()
-            await say(
-                update,
-                f'🔢 *Dividir em {count}x de aprox.* `{db.brl(part_sample)}`\n\n'
-                'Qual é a **data de vencimento da 1ª parcela**?\n'
-                '• Exemplo: `20/11/2026` ou `20/11`\n'
-                '*(As parcelas seguintes vencerão automaticamente no mesmo dia de cada mês)*'
-            )
-            return
-        elif mode_state == 'installment_due':
-            m_dt = re.search(r'\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b', prompt)
-            if not m_dt:
-                await say(update, 'Data não reconhecida. Informe no formato DD/MM/AAAA (ex.: `20/11/2026`):')
-                return
-            day_s, mon_s, yr_s = m_dt.group(1), m_dt.group(2), m_dt.group(3) or str(db.now().year)
-            try:
-                first_due = db.parse_date(f'{int(day_s):02d}/{int(mon_s):02d}/{yr_s}')
-            except ValueError as exc:
-                await say(update, f'Data inválida: {exc}. Digite DD/MM/AAAA (ex.: `20/11/2026`):')
-                return
-
-            title = edit_state['title']
-            total_cents = edit_state['total_amount']
-            count = edit_state['count']
-            edit_states.pop(user_id, None)
-
-            base_val = total_cents // count
-            remainder = total_cents % count
-            installments = []
-            cur_due = first_due
-            lines_preview = [
-                f'🔢 *Dívida Parcelada — {title}*',
-                f'💰 *Total:* `{db.brl(total_cents)}` em *{count} parcelas*:\n'
-            ]
-            for idx in range(1, count + 1):
-                part_amount = base_val + (1 if idx <= remainder else 0)
-                part_title = f"{title} [{idx}/{count}]"
-                installments.append({
-                    'title': part_title,
-                    'amount': part_amount,
-                    'due_date': cur_due
-                })
-                lines_preview.append(f'• {part_title}: `{db.brl(part_amount)}` — 🗓 `{db.short_date(cur_due)}`')
-                cur_due = db._next_month_due(cur_due)
-
-            first_m = first_due[:7]
-            cp_before = db.cumulative_planning(first_m)
-            first_part_amt = installments[0]['amount']
-            after_balance = cp_before['closing_balance'] - first_part_amt
-            lines_preview.append(
-                f'\n🧭 *Impacto no Planejamento de {first_m[5:]}/{first_m[:4]}:*\n'
-                f'• Sobra projetada antes: `{db.brl(cp_before["closing_balance"])}`\n'
-                f'• Sobra projetada após 1ª parcela: `{db.brl(after_balance)}`\n'
-                '*(Cada mês descontará apenas a sua respectiva parcela)*\n'
-                '\nPosso cadastrar todas essas parcelas na sua lista de contas a pagar?'
-            )
-            action = {'type': 'debt_installments', 'title': title, 'installments': installments}
-            await ask_action_confirmation(update, context, action, '\n'.join(lines_preview))
-            return
-        elif mode_state == 'new_rem':
-            edit_states.pop(user_id, None)
-            m_rem = re.match(r'^(\d{2}/\d{2}/\d{4})\s+(\d{2}:\d{2})\s+(.+)$', prompt.strip(), re.S)
-            if m_rem:
-                try:
-                    dt = datetime.strptime(m_rem.group(1) + ' ' + m_rem.group(2), '%d/%m/%Y %H:%M').replace(tzinfo=TZ)
-                    if dt <= db.now():
-                        await say(update, 'Informe data e hora futuras.')
-                        return
-                    action = {'type': 'reminder', 'due_at': dt.isoformat(), 'content': m_rem.group(3).strip()}
-                    await ask_action_confirmation(
-                        update, context, action,
-                        f'Confira o lembrete:\n\nLembrar: {m_rem.group(3).strip()}\nQuando: {m_rem.group(1)} às {m_rem.group(2)}\n\nPosso salvar esse lembrete?'
-                    )
-                    return
-                except ValueError as exc:
-                    await say(update, f'Data inválida: {exc}')
-                    return
-            prompt = f'Me lembra: {prompt}'
-        elif mode_state == 'new_exp':
-            rest = prompt
-            m_dt = re.search(r'\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b', rest)
-            exp_iso = None
-            if m_dt:
-                day_s, mon_s, yr_s = m_dt.group(1), m_dt.group(2), m_dt.group(3) or str(db.now().year)
-                try:
-                    exp_iso = db.parse_date(f'{int(day_s):02d}/{int(mon_s):02d}/{yr_s}')
-                except ValueError as exc:
-                    await say(update, f'Data inválida: {exc}. Use DD/MM/AAAA.')
-                    return
-                rest = (rest[:m_dt.start()] + ' ' + rest[m_dt.end():]).strip()
-            amt_tokens = [t for t in rest.split() if re.search(r'\d', t)]
-            if exp_iso and amt_tokens:
-                try:
-                    amt_str = amt_tokens[-1]
-                    amount = db.money_to_cents(amt_str)
-                    title = rest.replace(amt_str, '', 1).replace('R$', '').strip(' -–—')
-                    if title:
-                        edit_states.pop(user_id, None)
-                        cat = 'Salário' if any(w in normalized(title) for w in ('13', 'decimo', 'ferias', 'sal')) else 'Renda Extra'
-                        action = {'type': 'expected_income_add', 'title': title, 'amount': amount, 'expected_date': exp_iso, 'category': cat}
-                        await ask_action_confirmation(
-                            update, context, action,
-                            f'Agendar receita pontual a receber?\n\nDescrição: {title}\nValor: {db.brl(amount)}\nData prevista: {db.short_date(exp_iso)}'
-                        )
-                        return
-                except ValueError as exc:
-                    await say(update, f'Dados inválidos: {exc}')
-                    return
-            await say(update, 'Informe descrição, valor e data. Exemplo: `13º Salário 800,00 30/11/2026`')
-            return
-        elif mode_state == 'set_budget':
-            raw_b = prompt.strip().replace('R$', '').replace(' ', '')
-            if raw_b in ('0', '0,00', '0.00'):
-                edit_states.pop(user_id, None)
-                db.set_variable_budget(0)
-                await say(update, '✅ Meta de gastos avulsos desativada. O planejamento voltará a exibir apenas o ritmo real.')
-                return
-            try:
-                tokens = [t for t in prompt.split() if re.search(r'\d', t)]
-                cents = db.money_to_cents(tokens[-1] if tokens else prompt)
-                edit_states.pop(user_id, None)
-                db.set_variable_budget(cents)
-                await say(update, f'✅ Meta mensal de gastos avulsos definida em `{db.brl(cents)}/mês`! Já está ativa no seu *🧭 Planejamento*.')
-                return
-            except ValueError as exc:
-                await say(update, f'Valor inválido: {exc}. Digite o valor mensal (ex.: `400,00`) ou `0` para desativar.')
-                return
-        elif mode_state == 'reconcile':
-            try:
-                raw_s = prompt.strip().replace('R$', '').replace(' ', '')
-                if raw_s in ('0', '0,00', '0.00'):
-                    real_cents = 0
-                else:
-                    tokens = [t for t in prompt.split() if re.search(r'\d', t)]
-                    real_cents = db.money_to_cents(tokens[-1] if tokens else prompt)
-                edit_states.pop(user_id, None)
-                cur_bal = db.summary()['total']
-                diff = real_cents - cur_bal
-                if diff == 0:
-                    await say(update, f'✅ Seu saldo no FinanceAI (`{db.brl(cur_bal)}`) já está **100% igual** ao saldo real informado!')
-                    return
-                kind = 'receita' if diff > 0 else 'despesa'
-                amt = abs(diff)
-                action = {'type': 'transaction', 'kind': kind, 'amount': amt,
-                          'category': 'Ajuste', 'description': 'Ajuste de Saldo', 'occurred_date': None}
-                await ask_action_confirmation(
-                    update, context, action,
-                    f'🎯 Conferência de Saldo:\n\n'
-                    f'• No FinanceAI: {db.brl(cur_bal)}\n'
-                    f'• Saldo real informado: {db.brl(real_cents)}\n'
-                    f'• Diferença: {"+" if diff > 0 else "-"}{db.brl(amt)}\n\n'
-                    f'Posso lançar uma {kind} de {db.brl(amt)} (Ajuste de Saldo) para igualar?'
-                )
-                return
-            except ValueError as exc:
-                await say(update, f'Valor inválido: {exc}. Digite seu saldo real (ex.: `1250,40`).')
-                return
-        elif mode_state == 'sim_spend':
-            edit_states.pop(user_id, None)
-            sim_req = _parse_simulation_request(f'simular {prompt}')
-            if not sim_req:
-                await say(update, 'Não entendi o valor. Tente algo como `150` ou `300 em 3x dia 20`.')
-                return
-            sim = db.simulate_purchase(sim_req[0], installments=sim_req[1], first_due_iso=sim_req[2])
-            await say(update, _format_simulation_result(sim))
-            return
-        elif 'cap_debt_id' in edit_state:
-            debt_id = edit_state['cap_debt_id']
-            d = next((row for row in db.get_debts() if row['id'] == debt_id), None)
-            if not d:
-                edit_states.pop(user_id, None)
-                await say(update, 'Conta não encontrada.')
-                return
-            raw_c = prompt.strip().replace('R$', '').replace(' ', '')
-            if raw_c in ('0', '0,00', '0.00'):
-                cap_cents = 0
-            else:
-                try:
-                    tokens = [t for t in prompt.split() if re.search(r'\d', t)]
-                    cap_cents = db.money_to_cents(tokens[-1] if tokens else prompt)
-                except ValueError as exc:
-                    await say(update, f'Valor inválido: {exc}. Digite o valor mensal (ex.: `100,00`) ou `0` para remover o teto.')
-                    return
-            edit_states.pop(user_id, None)
-            action = {'type': 'debt_set_cap', 'debt_id': debt_id, 'title': d['title'], 'cap_cents': cap_cents}
-            msg_cap = (f'Remover o teto mensal de “{d["title"]}” (passar a cobrar o saldo integral)?'
-                       if cap_cents == 0
-                       else f'Definir teto mensal de {db.brl(cap_cents)}/mês para “{d["title"]}”?')
-            await ask_action_confirmation(update, context, action, msg_cap)
-            return
-        elif mode_state == 'new_inc':
-            rest = prompt
-            day_val = None
-            m_day = re.search(r'\b(?:todo\s+)?dia\s+(\d{1,2})\b', rest, re.I)
-            if m_day:
-                day_val = int(m_day.group(1))
-                rest = (rest[:m_day.start()] + ' ' + rest[m_day.end():]).strip()
-            num_tokens = [t for t in rest.split() if re.search(r'\d', t)]
-            if day_val is None and len(num_tokens) >= 2:
-                for tok in reversed(num_tokens):
-                    if re.fullmatch(r'\d{1,2}', tok) and 1 <= int(tok) <= 30:
-                        day_val = int(tok)
-                        rest = re.sub(rf'\b{tok}\b', ' ', rest, count=1).strip()
-                        num_tokens = [t for t in rest.split() if re.search(r'\d', t)]
-                        break
-            if day_val is not None and 1 <= day_val <= 30 and num_tokens:
-                try:
-                    amt_str = num_tokens[-1]
-                    amount = db.money_to_cents(amt_str)
-                    title = rest.replace(amt_str, '', 1).replace('R$', '').strip(' -–—')
-                    if title:
-                        edit_states.pop(user_id, None)
-                        cat = 'Salário' if 'sal' in normalized(title) else 'Renda Fixa'
-                        action = {'type': 'fixed_income_add', 'title': title, 'amount': amount, 'day': day_val, 'category': cat}
-                        await ask_action_confirmation(
-                            update, context, action,
-                            f'Cadastrar nova receita fixa?\n\nFonte: {title}\nValor: {db.brl(amount)}\nDia do mês: {day_val:02d}'
-                        )
-                        return
-                except ValueError as exc:
-                    await say(update, f'Dados inválidos: {exc}')
-                    return
-            await say(update, 'Informe o nome, valor e dia (1 a 30). Exemplo: `Aluguel Kitnet 600,00 dia 5`')
-            return
-        elif 'inc_id' in edit_state:
-            try:
-                tokens = [t for t in prompt.split() if re.search(r'\d', t)]
-                new_amt = db.money_to_cents(tokens[-1] if tokens else prompt)
-                inc_id = edit_state['inc_id']
-                inc = next((r for r in db.get_fixed_incomes(active_only=False) if r['id'] == inc_id), None)
-                edit_states.pop(user_id, None)
-                if not inc:
-                    await say(update, 'Receita fixa não encontrada.')
-                    return
-                action = {'type': 'fixed_income_edit', 'inc_id': inc_id, 'title': inc['title'], 'new_amount': new_amt}
-                await ask_action_confirmation(
-                    update, context, action,
-                    f'Alterar valor da receita fixa #{inc_id} ({inc["title"]})?\n\n'
-                    f'De: {db.brl(inc["amount"])}\nPara: {db.brl(new_amt)}'
-                )
-                return
-            except ValueError as exc:
-                await say(update, f'Valor inválido: {exc}. Digite apenas o valor, por exemplo: 950,00')
-                return
-        elif 'tx_id' in edit_state:
-            tx_id = edit_state['tx_id']
-            tx = db.get_transaction(tx_id)
-            if not tx or tx['debt_id']:
-                edit_states.pop(user_id, None)
-                await say(update, 'Lançamento não encontrado ou protegido.')
-                return
-            rest = prompt.strip()
-            new_date = None
-            m_dt = re.search(r'\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b', rest)
-            if m_dt:
-                day_s, mon_s, yr_s = m_dt.group(1), m_dt.group(2), m_dt.group(3) or str(db.now().year)
-                try:
-                    new_date = db.parse_date(f'{int(day_s):02d}/{int(mon_s):02d}/{yr_s}')
-                except ValueError as exc:
-                    await say(update, f'Data inválida: {exc}. Digite no formato DD/MM/AAAA.')
-                    return
-                rest = (rest[:m_dt.start()] + ' ' + rest[m_dt.end():]).strip()
-            new_amt = None
-            amt_tokens = [t for t in rest.split() if re.fullmatch(r'(?:r\$\s*)?\d+(?:[.,]\d{1,2})?', t, re.I)]
-            if amt_tokens:
-                try:
-                    new_amt = db.money_to_cents(amt_tokens[0])
-                    rest = rest.replace(amt_tokens[0], '', 1).replace('R$', '').strip(' -–—')
-                except ValueError:
-                    new_amt = None
-            new_desc = rest.strip() or None
-            if new_amt is None and new_date is None and new_desc is None:
-                await say(update, 'Informe o novo valor, nova data ou nova descrição (ou `cancelar`).')
-                return
-            edit_states.pop(user_id, None)
-            action = {
-                'type': 'tx_edit',
-                'tx_id': tx_id,
-                'amount': new_amt if new_amt is not None else tx['amount'],
-                'occurred_date': new_date or tx['occurred_at'][:10],
-                'description': new_desc if new_desc is not None else tx['description'],
-                'category': tx['category'],
-            }
-            await ask_action_confirmation(
-                update, context, action,
-                f'Confirmar edição do lançamento #{tx_id}?\n\n'
-                f'• Valor: {db.brl(action["amount"])}\n'
-                f'• Data: {db.short_date(action["occurred_date"])}\n'
-                f'• Descrição: {action["description"]}'
-            )
-            return
-        elif 'rec_id' in edit_state:
-            try:
-                tokens = [t for t in prompt.split() if re.search(r'\d', t)]
-                new_amt = db.money_to_cents(tokens[-1] if tokens else prompt)
-                rec_id = edit_state['rec_id']
-                rec = next((r for r in db.get_recurring(active_only=False) if r['id'] == rec_id), None)
-                edit_states.pop(user_id, None)
-                if not rec:
-                    await say(update, 'Conta fixa não encontrada.')
-                    return
-                action = {'type': 'recurring_edit', 'rec_id': rec_id, 'title': rec['title'], 'new_amount': new_amt}
-                await ask_action_confirmation(
-                    update, context, action,
-                    f'Alterar valor da conta fixa #{rec_id} ({rec["title"]}) e de suas faturas em aberto?\n\n'
-                    f'De: {db.brl(rec["amount"])}\n'
-                    f'Para: {db.brl(new_amt)}'
-                )
-                return
-            except ValueError as exc:
-                await say(update, f'Valor inválido: {exc}. Digite apenas o valor, por exemplo: 20,00')
-                return
-        rest = prompt
-        due_iso = None
-        m_dt = re.search(r'\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b', rest)
-        if m_dt:
-            day_s, mon_s, yr_s = m_dt.group(1), m_dt.group(2), m_dt.group(3) or str(db.now().year)
-            try:
-                due_iso = db.parse_date(f'{int(day_s):02d}/{int(mon_s):02d}/{yr_s}')
-            except ValueError as exc:
-                await say(update, f'Data inválida: {exc}. Digite no formato DD/MM/AAAA (ex.: 15/11/2026).')
-                return
-            rest = (rest[:m_dt.start()] + ' ' + rest[m_dt.end():]).strip()
-        new_amt = None
-        tokens = [t for t in rest.split() if re.search(r'\d', t)]
-        if tokens:
-            try:
-                new_amt = db.money_to_cents(tokens[-1])
-            except ValueError:
-                new_amt = None
-        if due_iso is not None or new_amt is not None:
-            debt_id = edit_state['debt_id']
-            d = next((row for row in db.get_debts() if row['id'] == debt_id), None)
-            edit_states.pop(user_id, None)
-            if not d:
-                await say(update, 'Conta não encontrada.')
-                return
-            new_total = (d['paid_amount'] + new_amt) if new_amt is not None else d['original_amount']
-            final_due = due_iso or d['due_date']
-            action = {'type': 'debt_edit', 'debt_id': debt_id, 'title': d['title'],
-                      'new_due_date': final_due, 'new_total': new_total}
-            await ask_action_confirmation(
-                update, context, action,
-                f'Confirmar alteração da conta #{debt_id} ({d["title"]})?\n\n'
-                f'• Valor restante: {db.brl(new_total - d["paid_amount"])}\n'
-                f'• Vencimento: {db.short_date(final_due)}'
-            )
+        handled, prompt = await forms.handle_edit_state(
+            update, context, user_id, prompt, shortcut, edit_states, edit_state, say, ask_action_confirmation
+        )
+        if handled:
             return
 
     drafts = context.application.bot_data.setdefault('natural_drafts', {})
@@ -2463,6 +1711,14 @@ async def _chat(update, context):
         direct_ans = direct_db_answer(prompt, context.application.bot_data)
         if direct_ans:
             await say(update, direct_ans); return
+        want_debts, target_month = asks_debts(prompt)
+        if want_debts:
+            period = extract_date_period(prompt)
+            if period:
+                await say(update, format_period_bills(*period))
+            else:
+                await debt_list(update, context, month=target_month)
+            return
 
     waiter = Waiting(update)
     waiter.start()
@@ -2767,12 +2023,24 @@ async def dispatch_natural_query(update, context, query):
             await say(update, direct_ans)
             return True
 
+    q_key = str(query or '').strip().lower()
+    target_month = extract_target_month(prompt)
+    if q_key == 'debts':
+        period = extract_date_period(prompt)
+        if period:
+            await say(update, format_period_bills(*period))
+        else:
+            await debt_list(update, context, month=target_month)
+        return True
+    if q_key == 'plan':
+        await plan(update, context, month=None if target_month == 'all' else target_month)
+        return True
     handlers = {
-        'balance': balance, 'debts': debt_list, 'report': report,
-        'history': history, 'plan': plan, 'reminders': reminder_list,
+        'balance': balance, 'report': report,
+        'history': history, 'reminders': reminder_list,
         'help': help_cmd,
     }
-    handler = handlers.get(str(query or '').strip().lower())
+    handler = handlers.get(q_key)
     if handler is None:
         return False
     await handler(update, context)
@@ -2935,19 +2203,6 @@ async def natural_action_callback(update, context):
             db.delete_reminder(int(action['rid']))
             await query.edit_message_text(
                 f'🗑️ Lembrete #{action["rid"]} cancelado.')
-        elif action_type == 'import_initial':
-            target = BASE / 'importar.json' if (BASE / 'importar.json').exists() else BASE / 'dados_iniciais.json'
-            importar.import_financial_data(str(target))
-            s = db.summary()
-            debts = db.get_debts()
-            recs = db.get_recurring()
-            await query.edit_message_text(
-                f'✅ Dados iniciais importados com sucesso!\n\n'
-                f'💰 Saldo atual em caixa: {db.brl(s["total"])}\n'
-                f'🟢 Receitas registradas: {db.brl(s["receita"])}\n'
-                f'🔴 Despesas pagas hoje: {db.brl(s["despesa"])}\n'
-                f'🔁 Contas fixas configuradas: {len(recs)}\n'
-                f'📅 Contas e parcelas em aberto: {len(debts)}')
         elif action_type == 'reset_all':
             if getattr(query, 'message', None) and hasattr(query.message, 'reply_document'):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -3215,15 +2470,19 @@ async def reminder_worker(application):
                 except Exception as exc:
                     log.warning('Falha na etapa %s: %s', step.__name__, type(exc).__name__)
             try:
-                db.generate_recurring()
+                cur_m = db.now().strftime('%Y-%m')
+                db.ensure_month_debts(db.next_month(cur_m) if db.now().day >= 28 else cur_m)
             except Exception:
                 log.exception('Falha ao gerar contas fixas')
         await asyncio.sleep(POLL_SECONDS)
 
 
 async def on_init(app):
+    health = db.db_health_check()
+    if not health['ok']:
+        log.warning('Alerta DBA na inicialização: %s', health)
     app.bot_data['reminder_task']=asyncio.create_task(reminder_worker(app))
-    log.info('FinanceAI inicializado. Proprietário configurado: %s',bool(OWNER_ID))
+    log.info('FinanceAI inicializado. Proprietário configurado: %s | Índices DBA: %d', bool(OWNER_ID), len(health['indexes']))
 
 
 async def on_stop(app):

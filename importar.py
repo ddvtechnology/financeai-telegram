@@ -122,7 +122,9 @@ def import_financial_data(filepath):
                 if paid_amount > amount:
                     raise ValueError(f"Valor pago ({db.brl(paid_amount)}) não pode ser maior que o total ({db.brl(amount)})")
 
-            debt_id = db.add_debt(amount=amount, due_date=due_date, title=title)
+            cap_raw = d.get('teto_mensal')
+            monthly_cap = db.money_to_cents(cap_raw) if cap_raw not in (None, '', 0, '0', '0.00', '0,00') else None
+            debt_id = db.add_debt(amount=amount, due_date=due_date, title=title, monthly_cap=monthly_cap)
             if paid_amount > 0:
                 pay_date = d.get('registrar_pagamento_em')
                 if pay_date:
@@ -204,6 +206,5 @@ def import_financial_data(filepath):
 
 
 if __name__ == '__main__':
-    default_file = 'importar.json' if Path('importar.json').is_file() else 'dados_iniciais.json'
-    target = sys.argv[1] if len(sys.argv) > 1 else default_file
+    target = sys.argv[1] if len(sys.argv) > 1 else 'importar.json'
     import_financial_data(target)

@@ -43,12 +43,17 @@ except ValueError:
 TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
 OWNER = os.getenv('TELEGRAM_OWNER_ID', '').strip()
 OWNER_ID = int(OWNER) if OWNER.isdigit() else 0
+GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions'
+GROQ_MODEL = os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b').strip() or 'openai/gpt-oss-120b'
+GROQ_REASONING_EFFORT = os.getenv('GROQ_REASONING_EFFORT', 'medium').strip().lower()
+if GROQ_REASONING_EFFORT not in ('low', 'medium', 'high'):
+    GROQ_REASONING_EFFORT = 'medium'
 NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions'
 MODELS = {
-    'rapido': ('nvidia/nemotron-3.5-lightning-30b-a3b', os.getenv('NVIDIA_KEY_LIGHTNING', '').strip()),
+    'rapido': (GROQ_MODEL, os.getenv('GROQ_API_KEY', '').strip()),
     'avancado': ('nvidia/nemotron-3-ultra-550b-a55b', os.getenv('NVIDIA_KEY_ULTRA', '').strip()),
-    # Gemini (Google AI Studio). O nome do modelo é configurável: GEMINI_MODEL no .env.
-    'gemini': (os.getenv('GEMINI_MODEL', 'gemini-flash-latest').strip() or 'gemini-flash-latest',
+    # Gemini (Google AI Studio). O nome do modelo é configurável via GEMINI_MODEL no .env.
+    'gemini': (os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite').strip() or 'gemini-3.5-flash-lite',
                os.getenv('GEMINI_API_KEY', '').strip()),
 }
 GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'

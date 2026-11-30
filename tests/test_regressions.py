@@ -228,68 +228,34 @@ class RegressionTests(unittest.TestCase):
             importar.import_financial_data(f)
         self.assertEqual(db.get_debts(open_only=False), [])
 
-    def test_dados_iniciais_import_and_balances(self):
-        dados_path = Path(__file__).resolve().parent.parent / 'dados_iniciais.json'
+    def test_example_import_and_monthly_cap_and_balances(self):
+        example_path = Path(__file__).resolve().parent.parent / 'importar.example.json'
         with mock.patch('builtins.print'):
-            importar.import_financial_data(dados_path)
+            importar.import_financial_data(example_path)
         s = db.summary('2026-10')
-        self.assertEqual(s['receita'], 282119)  # 1991,19 + 830,00
-        self.assertEqual(s['despesa'], 37500)   # 175,00 + 100,00 + 100,00
-        self.assertEqual(s['total'], 244619)    # R$ 2.446,19
+        self.assertEqual(s['receita'], 350000)
+        self.assertEqual(s['despesa'], 8550)
+        self.assertEqual(s['total'], 341450)
+        self.assertEqual(len(db.get_debts()), 2)
 
-        recs = db.get_recurring()
-        self.assertEqual(len(recs), 5)
-        combustivel = next(r for r in recs if 'Combustível' in r['title'])
-        self.assertEqual(combustivel['weekday'], 0)
-
-        debts = db.get_debts()
-        roupas = next(d for d in debts if d['title'] == 'Roupas - Ads MultiMarcas')
-        self.assertEqual(roupas['original_amount'] - roupas['paid_amount'], 14500)
-        perfumes = next(d for d in debts if d['title'] == 'Perfumes')
-        self.assertEqual(perfumes['original_amount'] - perfumes['paid_amount'], 44200)
-        comb_nov = [d for d in debts if d['title'] == 'Combustível']
+        # Também testa importação de conta fixa semanal e teto mensal via JSON
+        custom = {
+            'contas_fixas': [{'titulo': 'Combustível', 'valor': '20.00', 'dia_semana': 0, 'ultimo_mes_gerado': '2026-10'}],
+            'gerar_meses': ['2026-11'],
+            'contas_a_pagar': [{'titulo': 'Compra Parcelada', 'valor_total': '400.00', 'teto_mensal': '100.00', 'vencimento': '2026-11-30'}],
+        }
+        f = Path(self.dir.name) / 'custom.json'
+        f.write_text(json.dumps(custom), encoding='utf-8')
+        with mock.patch('builtins.print'):
+            importar.import_financial_data(f)
+        comb_nov = [d for d in db.get_debts() if d['title'] == 'Combustível']
         self.assertEqual(len(comb_nov), 5)  # 5 segundas-feiras em nov/2026
-
-    def test_menu_callback_import_initial_flow(self):
-        ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
-        msg = SimpleNamespace(reply_text=mock.AsyncMock(), reply_document=mock.AsyncMock())
-        q = SimpleNamespace(
-            data='mn:import_init',
-            message=msg,
-            answer=mock.AsyncMock(),
-            edit_message_text=mock.AsyncMock(),
-        )
-        upd = SimpleNamespace(
-            effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE),
-            effective_user=SimpleNamespace(id=bot.OWNER_ID),
-            message=None,
-            callback_query=q,
-        )
-        with mock.patch.object(bot, 'OWNER_ID', 1):
-            upd.effective_user.id = 1
-            asyncio.run(bot.menu_callback(upd, ctx))
-            pending = ctx.application.bot_data.get('natural_actions', {})
-            self.assertEqual(len(pending), 1)
-            nonce = next(iter(pending.keys()))
-            q_confirm = SimpleNamespace(
-                data=f'nl:confirm:{nonce}',
-                message=msg,
-                answer=mock.AsyncMock(),
-                edit_message_text=mock.AsyncMock(),
-            )
-            upd_confirm = SimpleNamespace(
-                effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE),
-                effective_user=SimpleNamespace(id=1),
-                message=None,
-                callback_query=q_confirm,
-            )
-            with mock.patch('builtins.print'):
-                asyncio.run(bot.natural_action_callback(upd_confirm, ctx))
-            self.assertEqual(db.summary('2026-10')['total'], 244619)
+        capped = next(d for d in db.get_debts() if d['title'] == 'Compra Parcelada')
+        self.assertEqual(db.monthly_due_amount(capped), 10000)
 
     def test_partial_payment_advances_due_date_and_month_filters(self):
-        did1 = db.add_debt(44200, '2026-11-30', 'Perfumes')
-        db.add_debt(16400, '2026-12-20', 'Cartão Joanna - Tablet [2/3]')
+        did1 = db.add_debt(44200, '2026-11-30', 'Compra Loja', monthly_cap=10000)
+        db.add_debt(16400, '2026-12-20', 'Cartão Tablet [2/3]')
         self.assertEqual(db.get_debt_months(), ['2026-11', '2026-12'])
         self.assertEqual(len(db.get_debts(month='2026-11')), 1)
         # Pagamento parcial em nov/2026 avança vencimento de 2026-11-30 para 2026-12-30
@@ -300,10 +266,10 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(db.get_debt_months(), ['2026-12'])
 
         # Testa callback dinâmico de receita fixa (mn:qinc_id:<id>)
-        sal15 = next(r for r in db.get_fixed_incomes() if r['amount'] == 93500)
+        inc_id = db.add_fixed_income('Salário (1ª parcela)', 93500, 15, 'Salário')
         ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
         msg = SimpleNamespace(reply_text=mock.AsyncMock(), reply_document=mock.AsyncMock())
-        q = SimpleNamespace(data=f'mn:qinc_id:{sal15["id"]}', message=msg, answer=mock.AsyncMock(), edit_message_text=mock.AsyncMock())
+        q = SimpleNamespace(data=f'mn:qinc_id:{inc_id}', message=msg, answer=mock.AsyncMock(), edit_message_text=mock.AsyncMock())
         upd = SimpleNamespace(effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE),
                               effective_user=SimpleNamespace(id=1), message=None, callback_query=q)
         with mock.patch.object(bot, 'OWNER_ID', 1):
@@ -314,15 +280,15 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(act['amount'], 93500)
             self.assertEqual(act['kind'], 'receita')
 
-    def test_perfumes_alert_and_photo_handler_and_guided_buttons(self):
-        did = db.add_debt(44200, db.now().date().isoformat(), 'Perfumes')
+    def test_monthly_cap_alert_and_photo_handler_and_guided_buttons(self):
+        did = db.add_debt(44200, db.now().date().isoformat(), 'Compra Loja', monthly_cap=10000)
         due_soon = db.get_debts_due_soon()
         self.assertEqual(len(due_soon), 1)
         self.assertEqual(due_soon[0]['remaining'], 10000)
         m_data = db.morning_data()
         self.assertEqual(m_data['debts'][0]['remaining'], 10000)
 
-        # Botão "✅ Já paguei" (da:pay:<id>) em Perfumes prepara R$ 100,00 (e não R$ 442,00)
+        # Botão "✅ Já paguei" (da:pay:<id>) prepara o teto mensal R$ 100,00 (e não R$ 442,00)
         ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
         msg = SimpleNamespace(text='Alerta', reply_text=mock.AsyncMock(), reply_document=mock.AsyncMock())
         q = SimpleNamespace(
@@ -488,14 +454,14 @@ class RegressionTests(unittest.TestCase):
         ans_term = bot.direct_db_answer('quanto gastei com farmacia este mes?')
         self.assertIn('45,00', ans_term)
 
-        # 2. Receitas fixas configuráveis
-        incomes = db.get_fixed_incomes()
-        self.assertEqual(len(incomes), 3)
+        # 2. Receitas fixas configuráveis (banco novo começa limpo, sem dados hardcoded)
+        self.assertEqual(db.get_fixed_incomes(), [])
         inc_id = db.add_fixed_income('Aluguel Kitnet', 50000, 5)
         db.update_fixed_income(inc_id, 55000)
         status = db.fixed_income_status(db.now().strftime('%Y-%m'))
-        self.assertEqual(status['expected'], 183500 + 55000)
+        self.assertEqual(status['expected'], 55000)
         db.remove_fixed_income(inc_id)
+        self.assertEqual(db.get_fixed_incomes(), [])
 
         # 3. document_handler aceita PDF
         ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
@@ -568,9 +534,12 @@ class RegressionTests(unittest.TestCase):
             # 3. Fluxo de caixa cronológico detecta falta de caixa antes do salário de 15/12 mesmo com saldo final positivo!
             db.reset_all()
             db.init()
+            db.add_fixed_income('Renda Cliente', 7000, 10, 'Renda Fixa')
+            db.add_fixed_income('Salário (1ª parcela dia 15)', 93500, 15, 'Salário')
+            db.add_fixed_income('Salário (parcela fim do mês)', 83000, 30, 'Salário')
             # Em 23/11 o usuário tem R$ 100,00 em caixa e ainda vai receber salário dia 30/11 (R$ 830,00),
             # e já recebeu R$ 935,00 (dia 15) e R$ 70,00 (dia 10) mas gastou R$ 905,00 em contas/avulsos.
-            db.insert_transaction('receita', 7000, 'Renda Fixa', 'Sistema Joaninha baby kids', '2026-11-09')
+            db.insert_transaction('receita', 7000, 'Renda Fixa', 'Renda Cliente', '2026-11-09')
             db.insert_transaction('receita', 93500, 'Salário', 'Salário (1ª parcela dia 15)', '2026-11-14')
             db.insert_transaction('despesa', 90500, 'Alimentação', 'Gastos do mês', '2026-11-20')
             # Sem contas restantes em 11/2026, mas com R$ 1.100,00 vencendo dia 06/12 (antes do salário de 15/12!)
@@ -609,8 +578,11 @@ class RegressionTests(unittest.TestCase):
         from config import TZ
         fixed_now = datetime(2026, 11, 23, 21, 0, tzinfo=TZ)
         with mock.patch.object(db, 'now', lambda: fixed_now):
+            db.add_fixed_income('Renda Cliente', 7000, 10, 'Renda Fixa')
+            db.add_fixed_income('Salário (1ª parcela dia 15)', 93500, 15, 'Salário')
+            db.add_fixed_income('Salário (parcela fim do mês)', 83000, 30, 'Salário')
             # Setup base: saldo R$ 100 em 23/11, salário dia 30/11 (R$ 830) a entrar, conta de R$ 1.100 em 06/12
-            db.insert_transaction('receita', 7000, 'Renda Fixa', 'Sistema Joaninha baby kids', '2026-11-09')
+            db.insert_transaction('receita', 7000, 'Renda Fixa', 'Renda Cliente', '2026-11-09')
             db.insert_transaction('receita', 93500, 'Salário', 'Salário (1ª parcela dia 15)', '2026-11-14')
             db.insert_transaction('despesa', 90500, 'Alimentação', 'Gastos do mês', '2026-11-20')
             db.add_debt(110000, '2026-12-06', 'Aluguel + Faturas Dez')
@@ -678,6 +650,140 @@ class RegressionTests(unittest.TestCase):
             with mock.patch.object(bot, 'OWNER_ID', 1):
                 asyncio.run(bot.chat(upd_rec, ctx))
             self.assertIn('Ajuste de Saldo', msg_rec.reply_text.call_args.args[0])
+
+    def test_dba_integrity_and_unified_bills_fixed_plus_non_fixed(self):
+        from datetime import datetime
+        from config import TZ
+
+        # 1. Auditoria DBA: integridade, FKs e 10 índices presentes
+        health = db.db_health_check()
+        self.assertTrue(health['ok'])
+        self.assertEqual(health['integrity'], 'ok')
+        self.assertEqual(health['fk_errors'], [])
+        for idx_name in ('idx_debts_due', 'idx_debts_open', 'idx_debts_rec_due', 'idx_dp_debt', 'idx_dp_tx', 'idx_tx_kind_date'):
+            self.assertIn(idx_name, health['indexes'])
+
+        # 2. ON DELETE CASCADE em debt_notifications: excluir dívida não deixa órfãos
+        d_tmp = db.add_debt(5000, '2026-12-10', 'Teste Cascade')
+        db.mark_debt_notified(d_tmp, '3d')
+        db.remove_debt(d_tmp)
+        with db.conn() as c:
+            orphans = c.execute('SELECT COUNT(*) FROM debt_notifications WHERE debt_id=?', (d_tmp,)).fetchone()[0]
+        self.assertEqual(orphans, 0)
+
+        # 3. recurring_id vincula dívida gerada, atualiza valor em aberto e nunca duplica
+        fixed_now = datetime(2026, 11, 30, 19, 10, tzinfo=TZ)
+        with mock.patch.object(db, 'now', lambda: fixed_now):
+            rec_acad = db.add_recurring('Academia', 8491, 4, last_generated='2026-11')
+            rec_alug = db.add_recurring('Aluguel', 20000, 6, last_generated='2026-11')
+            db.add_debt(16400, '2026-12-20', 'Cartão Tablet [2/3]')
+            db.add_debt(16400, '2027-01-20', 'Cartão Tablet [3/3]')
+
+            # Perguntar em linguagem natural "quais contas a pagar em dezembro?" mostra FIXAS + PARCELAS (sem IA!)
+            upd = fake_update('quais contas a pagar em dezembro?')
+            upd.message.text = 'quais contas a pagar em dezembro?'
+            upd.message.chat = SimpleNamespace(send_action=mock.AsyncMock())
+            ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
+            with mock.patch.object(bot.ai, 'interpret_message', side_effect=AssertionError('Não deve chamar IA')):
+                asyncio.run(bot.chat(upd, ctx))
+
+            dec_html, dec_mode = upd.message.sent[0]
+            self.assertEqual(dec_mode, 'HTML')
+            self.assertIn('Academia', dec_html)
+            self.assertIn('Aluguel', dec_html)
+            self.assertIn('Cartão Tablet [2/3]', dec_html)
+            self.assertIn('R$ 448,91', dec_html)  # 84,91 + 200,00 + 164,00
+            self.assertEqual(db.cumulative_planning('2026-12')['flow_total'], 44891)
+
+            # Verifica vínculo recurring_id e que editar o valor não duplica ao gerar de novo
+            acad_debt = next(d for d in db.get_debts(month='2026-12') if d['title'] == 'Academia')
+            self.assertEqual(acad_debt['recurring_id'], rec_acad)
+            db.update_recurring(rec_acad, 9000, update_open_debts=True)
+            db.generate_recurring('2026-12')
+            acad_debts = [d for d in db.get_debts(month='2026-12') if d['title'] == 'Academia']
+            self.assertEqual(len(acad_debts), 1)
+            self.assertEqual(acad_debts[0]['original_amount'], 9000)
+
+            # Mês futuro (01/2027) também mostra fixas projetadas + parcelas e bate com o planejamento
+            upd_jan = fake_update('o que tenho pra pagar em janeiro?')
+            upd_jan.message.text = 'o que tenho pra pagar em janeiro?'
+            upd_jan.message.chat = SimpleNamespace(send_action=mock.AsyncMock())
+            asyncio.run(bot.chat(upd_jan, ctx))
+            jan_html = upd_jan.message.sent[0][0]
+            self.assertIn('Academia', jan_html)
+            self.assertIn('Aluguel', jan_html)
+            self.assertIn('Cartão Tablet [3/3]', jan_html)
+            self.assertIn('fixa prevista', jan_html)
+            self.assertEqual(db.cumulative_planning('2027-01')['flow_total'], 9000 + 20000 + 16400)
+
+            # Não intercepta perguntas sobre recebimentos
+            self.assertEqual(bot.asks_debts('quanto tenho a receber em dezembro?'), (False, None))
+            self.assertIsNotNone(rec_alug)
+
+    def test_groq_model_and_unified_period_queries_and_timeline_context(self):
+        import io
+        from datetime import datetime
+        from config import TZ
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        # 1. Groq (openai/gpt-oss-120b) envia max_completion_tokens=2048, top_p=1, temperature=1, reasoning_effort=medium
+        captured = {}
+        def fake_open(req, timeout=0):
+            captured['url'] = req.full_url
+            captured['auth'] = req.get_header('Authorization')
+            captured['ua'] = req.get_header('User-agent')
+            captured['body'] = json.loads(req.data.decode('utf-8'))
+            return FakeResp(json.dumps({'choices': [{'message': {'content': 'Análise ok'}, 'finish_reason': 'stop'}]}).encode())
+
+        with mock.patch.dict(ai.MODELS, {'rapido': ('openai/gpt-oss-120b', 'gsk_test'), 'avancado': ('m2', ''), 'gemini': ('g', '')}), \
+                mock.patch.object(ai.urllib.request, 'urlopen', fake_open):
+            resp, used, extra = ai._request_with_fallback('analise meu planejamento', [{'role': 'user', 'content': 'oi'}], 2048, 0.3)
+        self.assertEqual((resp, used, extra), ('Análise ok', 'rapido', ''))
+        self.assertEqual(captured['url'], ai.GROQ_URL)
+        self.assertEqual(captured['auth'], 'Bearer gsk_test')
+        self.assertTrue(captured['ua'])
+        self.assertEqual(captured['body']['model'], 'openai/gpt-oss-120b')
+        self.assertEqual(captured['body']['max_completion_tokens'], 2048)
+        self.assertEqual(captured['body']['top_p'], 1)
+        self.assertEqual(captured['body']['temperature'], 1.0)
+        self.assertEqual(captured['body']['reasoning_effort'], 'medium')
+        self.assertEqual(ai.MODELS['gemini'][0], 'gemini-3.5-flash-lite')
+
+        # 2. Subperíodo unificado (fixas + não fixas juntas) e contexto cronológico para a IA
+        fixed_now = datetime(2026, 11, 30, 19, 30, tzinfo=TZ)
+        with mock.patch.object(db, 'now', lambda: fixed_now):
+            db.insert_transaction('receita', 50000, 'Salário', 'Saldo', '2026-11-30')
+            db.add_recurring('Academia', 8491, 4, last_generated='2026-11')
+            db.add_recurring('Aluguel', 20000, 6, last_generated='2026-11')
+            db.add_debt(12000, '2026-12-12', 'Fatura Cartão')
+            db.add_debt(30000, '2026-12-25', 'Faculdade')
+
+            # Pergunta de período ("1ª quinzena de dezembro") une fixas + não fixas até dia 15
+            upd = fake_update()
+            upd.message.text = 'quanto tenho pra pagar na primeira quinzena de dezembro?'
+            upd.message.chat = SimpleNamespace(send_action=mock.AsyncMock())
+            ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
+            with mock.patch.object(bot.ai, 'interpret_message', side_effect=AssertionError('Não deve chamar IA')):
+                asyncio.run(bot.chat(upd, ctx))
+            period_txt = upd.message.sent[0][0]
+            self.assertIn('Academia', period_txt)
+            self.assertIn('Aluguel', period_txt)
+            self.assertIn('Fatura Cartão', period_txt)
+            self.assertNotIn('Faculdade', period_txt)
+            self.assertIn('R$ 404,91', period_txt)  # 84,91 + 200,00 + 120,00
+
+            # Pergunta analítica NÃO é interceptada por asks_debts (vai para a IA fazer análise!)
+            self.assertEqual(bot.asks_debts('analise minha primeira quinzena de dezembro, vai faltar dinheiro?'), (False, None))
+
+            # ai_context inclui agenda unificada + fluxo dia a dia (inclusive antes das entradas)
+            ai_ctx = db.ai_context()
+            self.assertIn('AGENDA UNIFICADA DE CONTAS A PAGAR POR MÊS', ai_ctx)
+            self.assertIn('FLUXO DE CAIXA DIA A DIA (PERÍODOS ANTES E DEPOIS DAS ENTRADAS)', ai_ctx)
+            self.assertIn('Academia [fixa]', ai_ctx)
+            self.assertIn('Fatura Cartão [parcela/avulsa]', ai_ctx)
 
 
 if __name__ == '__main__':

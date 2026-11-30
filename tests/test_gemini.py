@@ -87,7 +87,8 @@ class GeminiTests(unittest.TestCase):
 
     def test_auto_mode_falls_back_to_gemini_when_nvidia_fails(self):
         db.set_mode('auto')
-        with mock.patch.dict(ai.MODELS, {'rapido': ('m1', 'nvkey'), 'avancado': ('m2', 'nvkey'), 'gemini': ('g1', 'gemkey')}), \
+        with mock.patch.dict(ai.MODELS, {'rapido': ('openai/gpt-oss-120b', 'gqkey'), 'avancado': ('m2', 'nvkey'), 'gemini': ('g1', 'gemkey')}), \
+                mock.patch.object(ai, '_groq_call', side_effect=RuntimeError('API Groq indisponível: HTTP 503.')), \
                 mock.patch.object(ai, '_http_call', side_effect=RuntimeError('API NVIDIA indisponível: HTTP 503.')), \
                 mock.patch.object(ai, '_gemini_call', return_value=ai._Text('Salvo pelo Gemini')):
             resp, used, note = ai._request_with_fallback('oi', [{'role': 'user', 'content': 'oi'}], 500, 0.3)
