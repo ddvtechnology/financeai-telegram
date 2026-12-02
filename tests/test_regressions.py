@@ -917,6 +917,29 @@ class RegressionTests(unittest.TestCase):
                 self.assertFalse(any('11/2026' in t for t in pl_btns), f'Planejamento não deve mostrar 11/2026: {pl_btns}')
                 self.assertTrue(any('02/2027' in t for t in pl_btns))
 
+                # 6) Contas que encerram em dezembro: marcadas com [ENCERRA NESTE MÊS] no ai_context
+                # e guardrail redireciona "quais contas encerram/acabam em dezembro?" para ai.answer em vez de debt_list!
+                db.add_debt(3300, '2026-12-20', 'Cartão Farmácia [2/2]')
+                db.add_debt(3000, '2026-12-20', 'Cartão Joaninha [2/3]')
+                db.add_debt(4500, '2026-12-30', 'Roupas')
+                id_perf = db.add_debt(34200, '2026-12-30', 'Perfumes')
+                db.set_debt_monthly_cap(id_perf, 10000)
+
+                ai_ctx2 = db.ai_context()
+                self.assertIn('Cartão Farmácia [2/2] [parcela/avulsa] [ENCERRA NESTE MÊS]', ai_ctx2)
+                self.assertIn('Roupas [parcela/avulsa] [ENCERRA NESTE MÊS]', ai_ctx2)
+                self.assertNotIn('Cartão Joaninha [2/3] [parcela/avulsa] [ENCERRA NESTE MÊS]', ai_ctx2)
+                self.assertNotIn('Perfumes [parcela/avulsa] [ENCERRA NESTE MÊS]', ai_ctx2)
+                self.assertIn('Encerram neste mês:', ai_ctx2)
+
+                upd_end = fake_update()
+                upd_end.message.text = 'quais contas encerram agora em dezembro?'
+                with mock.patch.object(bot.ai, 'answer', mock.AsyncMock(return_value='Encerram em 12/2026: Farmácia [2/2] e Roupas.')) as m_ans:
+                    ok_end = asyncio.run(bot.dispatch_natural_query(upd_end, ctx, 'debts', {'month': '2026-12'}))
+                self.assertTrue(ok_end)
+                m_ans.assert_awaited_once()
+                self.assertIn('Farmácia [2/2]', upd_end.message.sent[-1][0])
+
 
 if __name__ == '__main__':
     unittest.main()

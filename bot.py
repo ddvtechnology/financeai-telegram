@@ -2053,14 +2053,25 @@ async def dispatch_natural_query(update, context, query, params=None):
         await say(update, result_text)
         return True
 
-    # Guardrail: nunca disparar debt_list (debts) se a mensagem é sobre recebimento ou salário.
-    if q_key == 'debts' and (
-        re.search(r'\b(receb|sal[aá]rio|complemento|adiantamento|ganh|renda|prefeitura|contrato|a receber)\b', prompt, re.I)
-    ):
-        log.info('Guardrail: query debts bloqueado para mensagem de recebimento')
-        result_text = await ai.answer(prompt)
-        await say(update, result_text)
-        return True
+    # Guardrail: nunca disparar debt_list (debts) se a mensagem é sobre recebimento/salário
+    # ou pede filtro/análise específica que debt_list não filtra (ex.: "quais encerram/acabam em dezembro?").
+    if q_key == 'debts':
+        plain_prompt = normalized(prompt)
+        if re.search(r'\b(receb|sal[aá]rio|complemento|adiantamento|ganh|renda|prefeitura|contrato|a receber)\b', prompt, re.I):
+            log.info('Guardrail: query debts bloqueado para mensagem de recebimento')
+            result_text = await ai.answer(prompt)
+            await say(update, result_text)
+            return True
+        is_overdue_req = p.get('overdue') is True or str(p.get('status') or '').strip().lower() in ('overdue', 'atrasada', 'atrasadas', 'vencida', 'vencidas')
+        if not is_overdue_req and not (p.get('start_date') and p.get('end_date')) and re.search(
+            r'\b(encerr\w*|acab\w*|termin\w*|ultimas? parcelas?|apenas as|so as|somente as|'
+            r'maior|menor|quantas parcelas|quando termina|economiz\w*|alivi\w*|tem certeza)\b',
+            plain_prompt,
+        ):
+            log.info('Guardrail: query debts redirecionado para ai.answer (filtro/análise específica)')
+            result_text = await ai.answer(prompt)
+            await say(update, result_text)
+            return True
 
     def _valid_m(val):
         s = str(val or '').strip()

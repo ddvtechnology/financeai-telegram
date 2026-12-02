@@ -550,6 +550,18 @@ def simulate_purchase(total_cents, installments=1, first_due_iso=None):
     }
 
 
+def _bill_ends_in_month(item, target_m):
+    """Retorna True se a conta não-fixa encerra/quita definitivamente em `target_m`."""
+    if item.get('recurring_id') or item['due_date'][:7] != target_m:
+        return False
+    if item['monthly_due'] < item['remaining']:
+        return False
+    m_inst = re.search(r'\[(\d+)\s*/\s*(\d+)\]', str(item.get('title') or ''))
+    if m_inst:
+        return int(m_inst.group(1)) >= int(m_inst.group(2))
+    return True
+
+
 def ai_context():
     """Contexto financeiro enxuto e 100% fiel ao banco para o modelo de IA."""
     s = db.summary()
@@ -663,20 +675,24 @@ def ai_context():
             sum(i['amount'] for i in inc_m['items'] if not i.get('received') and int(i['day']) > 15)
             + sum(e['amount'] for e in exp_m if int(e['expected_date'][8:10]) > 15)
         )
+        ending_items = [x for x in m_items if _bill_ends_in_month(x, m_proj)]
+        ending_tot = sum(x['monthly_due'] for x in ending_items)
         late_part = f" | Atrasadas anteriores: {db.brl(late_tot)} (1ª quinzena + atrasadas: {db.brl(q1_tot + late_tot)})" if late_tot else ''
+        end_part = f" | Encerram neste mês: {db.brl(ending_tot)} ({len(ending_items)} conta(s))" if ending_items else ''
         lines.append(
             f"  [Mês {m_lbl} — Total a pagar: {db.brl(late_tot + q1_tot + q2_tot)}{late_part} | "
-            f"1ª quinzena (01-15): {db.brl(q1_tot)} | 2ª quinzena (16-31): {db.brl(q2_tot)} | "
+            f"1ª quinzena (01-15): {db.brl(q1_tot)} | 2ª quinzena (16-31): {db.brl(q2_tot)}{end_part} | "
             f"Entradas a receber até dia 15: {db.brl(in_q1)} | dias 16-31: {db.brl(in_q2)}]:"
         )
         for x in m_items:
             kind_tag = '[fixa]' if x.get('recurring_id') else '[parcela/avulsa]'
             late_tag = ' [ATRASADA!]' if x['due_date'] < today_iso else ''
+            end_tag = ' [ENCERRA NESTE MÊS]' if _bill_ends_in_month(x, m_proj) else ''
             id_txt = f"#{x['id']} " if x['id'] is not None else ''
             if x['monthly_due'] < x['remaining']:
                 lines.append(f"  - {db.short_date(x['due_date'])} | {id_txt}{x['title']} {kind_tag}{late_tag}: {db.brl(x['monthly_due'])} no mês (saldo total {db.brl(x['remaining'])})")
             else:
-                lines.append(f"  - {db.short_date(x['due_date'])} | {id_txt}{x['title']} {kind_tag}{late_tag}: {db.brl(x['monthly_due'])}")
+                lines.append(f"  - {db.short_date(x['due_date'])} | {id_txt}{x['title']} {kind_tag}{late_tag}{end_tag}: {db.brl(x['monthly_due'])}")
     if not any_bill and not debts:
         lines.append('- Nenhuma conta cadastrada')
 
