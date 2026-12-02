@@ -138,10 +138,14 @@ def format_period_bills(start_iso, end_iso, label=None):
     res = db.bills_in_period(start_iso, end_iso)
     lbl = label or f'{db.short_date(res["start"])} a {db.short_date(res["end"])}'
     items = res['items']
-    if not items:
+    overdue = res.get('overdue_items') or []
+    overdue_tot = res.get('overdue_total') or 0
+    if not items and not overdue:
         return f'📅 *CONTAS A PAGAR ({lbl}):*\n\n🎉 Nenhuma conta (fixa ou avulsa) vencendo nesse período.'
 
     lines = [f'📅 *CONTAS A PAGAR ({lbl}) — fixas + parcelas:*\n']
+    if not items:
+        lines.append('🎉 Nenhuma conta vencendo dentro desse intervalo.')
     for it in items:
         is_fixed = bool(it.get('recurring_id'))
         badge = '🔁' if is_fixed else '📌'
@@ -152,10 +156,44 @@ def format_period_bills(start_iso, end_iso, label=None):
         else:
             lines.append(f'{badge}{tag} *{it["title"]}* — `{db.brl(it["monthly_due"])}` | 🗓 `{due_br}`')
 
+    if overdue:
+        lines.append('')
+        lines.append(f'⚠️ *EM ATRASO (vencidas antes de {db.short_date(res["start"])}):*')
+        for it in overdue:
+            badge = '🔁' if it.get('recurring_id') else '📌'
+            tag = f' *#{it["id"]}*' if it.get('id') else ''
+            lines.append(f'🔴 {badge}{tag} *{it["title"]}* — `{db.brl(it["monthly_due"])}` | venceu `{db.short_date(it["due_date"])}`')
+
     lines.append('')
     lines.append(f'📆 *Total no período:* `{db.brl(res["total"])}` ({len(items)} conta(s))')
     if res['fixed_total'] and res['non_fixed_total']:
         lines.append(f'  ↳ Fixas: `{db.brl(res["fixed_total"])}` | Parcelas/avulsas: `{db.brl(res["non_fixed_total"])}`')
+    if overdue:
+        lines.append(f'⚠️ *Atrasadas em aberto:* `{db.brl(overdue_tot)}` ({len(overdue)} conta(s))')
+        lines.append(f'💰 *Total geral (período + atrasadas):* `{db.brl(res["total_with_overdue"])}`')
+    return '\n'.join(lines)
+
+
+def format_overdue_bills():
+    """Lista exclusivamente contas/dívidas em aberto já vencidas (due_date < hoje)."""
+    today_dt = db.now().date()
+    today_iso = today_dt.isoformat()
+    overdue = [d for d in db.get_debts(open_only=True) if d['due_date'] < today_iso]
+    if not overdue:
+        return '✅ Parabéns! Você não tem nenhuma conta atrasada em aberto.'
+    lines = [f'🚨 *CONTAS ATRASADAS EM ABERTO (antes de {db.short_date(today_iso)}):*\n']
+    total = 0
+    for d in overdue:
+        amt = db.monthly_due_amount(d)
+        total += amt
+        days_late = (today_dt - date.fromisoformat(d['due_date'])).days
+        badge = '🔁' if d.get('recurring_id') else '📌'
+        lines.append(
+            f'🔴 {badge} *#{d["id"]}* *{d["title"]}* — `{db.brl(amt)}` | '
+            f'venceu `{db.short_date(d["due_date"])}` _({days_late} dia(s) de atraso)_'
+        )
+    lines.append('')
+    lines.append(f'📆 *Total atrasado em aberto:* `{db.brl(total)}` ({len(overdue)} conta(s))')
     return '\n'.join(lines)
 
 
@@ -277,6 +315,9 @@ def execute_data_query(query_name, params=None):
         if s_iso and e_iso:
             return format_period_bills(s_iso, e_iso)
         return None
+
+    if q == 'overdue_bills':
+        return format_overdue_bills()
 
     if q == 'day_transactions':
         day_iso = _valid_iso_date(p.get('date') or p.get('start_date'))

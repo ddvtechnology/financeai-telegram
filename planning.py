@@ -264,9 +264,19 @@ def bills_in_period(start_iso, end_iso):
         m_iter = db.next_month(m_iter)
 
     items = []
+    overdue_items = []
     seen_real_ids = set()
+    seen_overdue_ids = set()
     for m in months:
-        for it in project_month_debts(m, include_overdue=(m == cur_m and start_s <= today_s)):
+        include_late = (m == cur_m and start_s <= today_s)
+        for it in project_month_debts(m, include_overdue=include_late):
+            if include_late and it['due_date'] < start_s and it['due_date'] < today_s:
+                if it['id'] is not None:
+                    if it['id'] in seen_overdue_ids:
+                        continue
+                    seen_overdue_ids.add(it['id'])
+                overdue_items.append(it)
+                continue
             if not (start_s <= it['due_date'] <= end_s):
                 continue
             if it['id'] is not None and not it['projected']:
@@ -276,8 +286,10 @@ def bills_in_period(start_iso, end_iso):
             items.append(it)
 
     items.sort(key=lambda x: (x['due_date'], x['title']))
+    overdue_items.sort(key=lambda x: (x['due_date'], x['title']))
     fixed_total = sum(x['monthly_due'] for x in items if x.get('recurring_id'))
     total = sum(x['monthly_due'] for x in items)
+    overdue_total = sum(x['monthly_due'] for x in overdue_items)
     return {
         'start': start_s,
         'end': end_s,
@@ -285,6 +297,9 @@ def bills_in_period(start_iso, end_iso):
         'total': total,
         'fixed_total': fixed_total,
         'non_fixed_total': total - fixed_total,
+        'overdue_items': overdue_items,
+        'overdue_total': overdue_total,
+        'total_with_overdue': total + overdue_total,
     }
 
 
@@ -302,8 +317,10 @@ def _simulate_month_cashflow(month, opening_balance, items, inc_info, extra_inco
         entry['events'].append((kind, delta, label))
 
     for x in items:
-        eff_date = today_iso if (month == current and x['due_date'] < today_iso) else x['due_date']
-        _add(eff_date, x['monthly_due'], 'out', x['title'])
+        is_late = (month == current and x['due_date'] < today_iso)
+        eff_date = today_iso if is_late else x['due_date']
+        lbl = f"{x['title']} (atrasada {db.short_date(x['due_date'])[:5]})" if is_late else x['title']
+        _add(eff_date, x['monthly_due'], 'out', lbl)
 
     for inc in inc_info.get('items', []):
         if inc.get('received'):
@@ -603,7 +620,24 @@ def ai_context():
             paid_info = f"paga em {db.short_date(pd['paid_at'])}" if pd.get('paid_at') else 'quitada'
             lines.append(f"- #{pd['id']} {pd['title']}: {db.brl(pd['original_amount'])} (vencia {db.short_date(pd['due_date'])}, {paid_info})")
 
-    proj_months = sorted({s['month'], db.next_month(s['month']), db.next_month(db.next_month(s['month']))} | set(db.get_debt_months()[:4]))[:3]
+    today_dt = db.now().date()
+    today_iso = today_dt.isoformat()
+    overdue_open = [d for d in debts if d['due_date'] < today_iso]
+    lines.append(f"\n=== CONTAS ATRASADAS EM ABERTO (VENCIDAS ANTES DE {db.short_date(today_iso)}) ===")
+    if overdue_open:
+        for od in overdue_open:
+            days_late = (today_dt - date.fromisoformat(od['due_date'])).days
+            kind_tag = '[fixa]' if od.get('recurring_id') else '[parcela/avulsa]'
+            lines.append(
+                f"- #{od['id']} {od['title']} {kind_tag}: {db.brl(db.monthly_due_amount(od))} "
+                f"(venceu {db.short_date(od['due_date'])} — {days_late} dia(s) de atraso)"
+            )
+        lines.append(f"Total atrasado em aberto: {db.brl(sum(db.monthly_due_amount(d) for d in overdue_open))} ({len(overdue_open)} conta(s))")
+    else:
+        lines.append('- Nenhuma conta atrasada em aberto.')
+
+    future_debt_months = [m for m in db.get_debt_months() if m >= s['month']]
+    proj_months = sorted({s['month'], db.next_month(s['month']), db.next_month(db.next_month(s['month']))} | set(future_debt_months[:4]))[:3]
     lines.append('\n=== AGENDA UNIFICADA DE CONTAS A PAGAR POR MÊS (FIXAS + PARCELAS + AVULSAS JUNTAS) ===')
     any_bill = False
     for m_proj in proj_months:
@@ -613,16 +647,33 @@ def ai_context():
             lines.append(f"  [Mês {m_lbl}]: Nenhuma conta em aberto")
             continue
         any_bill = True
-        q1_tot = sum(x['monthly_due'] for x in m_items if int(x['due_date'][8:10]) <= 15)
-        q2_tot = sum(x['monthly_due'] for x in m_items if int(x['due_date'][8:10]) > 15)
-        lines.append(f"  [Mês {m_lbl} — Total: {db.brl(q1_tot + q2_tot)} | 1ª quinzena (01-15): {db.brl(q1_tot)} | 2ª quinzena (16-31): {db.brl(q2_tot)}]:")
+        late_tot = sum(x['monthly_due'] for x in m_items if x['due_date'][:7] < m_proj)
+        q1_tot = sum(x['monthly_due'] for x in m_items if x['due_date'][:7] == m_proj and int(x['due_date'][8:10]) <= 15)
+        q2_tot = sum(x['monthly_due'] for x in m_items if x['due_date'][:7] == m_proj and int(x['due_date'][8:10]) > 15)
+        inc_m = fixed_income_status(m_proj)
+        exp_m = db.get_expected_incomes(pending_only=True, month=m_proj)
+        in_q1 = (
+            sum(i['amount'] for i in inc_m['items'] if not i.get('received') and int(i['day']) <= 15)
+            + sum(e['amount'] for e in exp_m if int(e['expected_date'][8:10]) <= 15)
+        )
+        in_q2 = (
+            sum(i['amount'] for i in inc_m['items'] if not i.get('received') and int(i['day']) > 15)
+            + sum(e['amount'] for e in exp_m if int(e['expected_date'][8:10]) > 15)
+        )
+        late_part = f" | Atrasadas anteriores: {db.brl(late_tot)} (1ª quinzena + atrasadas: {db.brl(q1_tot + late_tot)})" if late_tot else ''
+        lines.append(
+            f"  [Mês {m_lbl} — Total a pagar: {db.brl(late_tot + q1_tot + q2_tot)}{late_part} | "
+            f"1ª quinzena (01-15): {db.brl(q1_tot)} | 2ª quinzena (16-31): {db.brl(q2_tot)} | "
+            f"Entradas a receber até dia 15: {db.brl(in_q1)} | dias 16-31: {db.brl(in_q2)}]:"
+        )
         for x in m_items:
             kind_tag = '[fixa]' if x.get('recurring_id') else '[parcela/avulsa]'
+            late_tag = ' [ATRASADA!]' if x['due_date'] < today_iso else ''
             id_txt = f"#{x['id']} " if x['id'] is not None else ''
             if x['monthly_due'] < x['remaining']:
-                lines.append(f"  - {db.short_date(x['due_date'])} | {id_txt}{x['title']} {kind_tag}: {db.brl(x['monthly_due'])} no mês (saldo total {db.brl(x['remaining'])})")
+                lines.append(f"  - {db.short_date(x['due_date'])} | {id_txt}{x['title']} {kind_tag}{late_tag}: {db.brl(x['monthly_due'])} no mês (saldo total {db.brl(x['remaining'])})")
             else:
-                lines.append(f"  - {db.short_date(x['due_date'])} | {id_txt}{x['title']} {kind_tag}: {db.brl(x['monthly_due'])}")
+                lines.append(f"  - {db.short_date(x['due_date'])} | {id_txt}{x['title']} {kind_tag}{late_tag}: {db.brl(x['monthly_due'])}")
     if not any_bill and not debts:
         lines.append('- Nenhuma conta cadastrada')
 
@@ -651,7 +702,7 @@ def ai_context():
         for m_lbl, cp in timeline_months:
             lines.append(f"  [{m_lbl} — Saldo inicial: {db.brl(cp['opening_balance'])}]:")
             for ev in cp['timeline']:
-                parts_ev = [f"{'+' if k == 'in' else '-'}{db.brl(a)} {lbl[:24]}" for k, a, lbl in ev['events']]
+                parts_ev = [f"{'+' if k == 'in' else '-'}{db.brl(a)} {lbl[:36]}" for k, a, lbl in ev['events']]
                 flag = ' [NEGATIVO!]' if ev['balance'] < 0 else (' [MENOR SALDO]' if ev['date'] == cp['min_balance_date'] else '')
                 lines.append(f"  • {db.short_date(ev['date'])[:5]}: {', '.join(parts_ev)} => saldo {db.brl(ev['balance'])}{flag}")
 

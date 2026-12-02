@@ -138,13 +138,36 @@ def _msg(update):
     )
 
 
+def _split_chunks(text, limit=3800):
+    """Divide textos longos respeitando quebras de linha para nunca cortar tags HTML/Markdown ao meio."""
+    if not text or len(text) <= limit:
+        return [text]
+    chunks, cur, cur_len = [], [], 0
+    for line in text.splitlines(keepends=True):
+        if len(line) > limit:
+            if cur:
+                chunks.append(''.join(cur))
+                cur, cur_len = [], 0
+            for i in range(0, len(line), limit):
+                chunks.append(line[i:i + limit])
+            continue
+        if cur_len + len(line) > limit and cur:
+            chunks.append(''.join(cur))
+            cur, cur_len = [], 0
+        cur.append(line)
+        cur_len += len(line)
+    if cur:
+        chunks.append(''.join(cur))
+    return chunks or [text]
+
+
 async def say(update, text, keyboard=None, parse_mode='Markdown'):
     """Divide respostas mantendo o teclado persistente e suportando formatação Markdown/HTML."""
     msg = _msg(update)
     markup = keyboard if keyboard is not None else main_keyboard()
     if parse_mode == 'Markdown':
         text = clean_telegram_markdown(text)
-    chunks = [text[start:start+3900] for start in range(0, len(text), 3900)] or [text]
+    chunks = _split_chunks(text, 3800)
     for idx, chunk in enumerate(chunks):
         is_last = (idx == len(chunks) - 1)
         k = markup if is_last else None
@@ -404,6 +427,7 @@ async def debt_list(update, context, month=None):
     if not items:
         lines.append(f'🎉 Nenhuma conta a pagar em <b>{head_label}</b>.\n')
     else:
+        today_iso = db.now().date().isoformat()
         last_m_hdr = None
         for it in items[:45]:
             d_m = it['due_date'][:7]
@@ -413,6 +437,7 @@ async def debt_list(update, context, month=None):
             rem = it['remaining']
             m_amt = it['monthly_due']
             due_br = db.short_date(it['due_date'])
+            late_tag = ' ⚠️ <i>atrasada</i>' if it['due_date'] < today_iso else ''
             title = html.escape(str(it['title']))
             is_fixed = bool(it.get('recurring_id'))
             if it['projected'] and it['id'] is None:
@@ -431,10 +456,10 @@ async def debt_list(update, context, month=None):
             if m_amt < rem:
                 lines.append(
                     f'{badge} {id_tag} <b>{title}</b>\n'
-                    f'   No mês: <code>{html.escape(db.brl(m_amt))}</code> <i>(Saldo total: {html.escape(db.brl(rem))})</i> | 🗓 <code>{due_br}</code>\n'
+                    f'   No mês: <code>{html.escape(db.brl(m_amt))}</code> <i>(Saldo total: {html.escape(db.brl(rem))})</i> | 🗓 <code>{due_br}</code>{late_tag}\n'
                 )
             else:
-                lines.append(f'{badge} {id_tag} <b>{title}</b>\n   Valor: <code>{html.escape(db.brl(m_amt))}</code> | 🗓 <code>{due_br}</code>\n')
+                lines.append(f'{badge} {id_tag} <b>{title}</b>\n   Valor: <code>{html.escape(db.brl(m_amt))}</code> | 🗓 <code>{due_br}</code>{late_tag}\n')
         if len(items) > 45:
             lines.append(f'... e mais {len(items) - 45} contas.\n')
 
@@ -2008,6 +2033,14 @@ async def dispatch_natural_query(update, context, query, params=None):
         return s if re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', s) else None
 
     if q_key == 'debts':
+        if p.get('overdue') is True or str(p.get('status') or '').strip().lower() in ('overdue', 'atrasada', 'atrasadas', 'vencida', 'vencidas'):
+            text = execute_data_query('overdue_bills', p)
+            if text:
+                await say(update, text)
+                if prompt:
+                    db.remember('user', prompt)
+                    db.remember('assistant', text[:600])
+                return True
         if p.get('start_date') and p.get('end_date'):
             text = execute_data_query('bills_period', p)
             if text:
@@ -2023,7 +2056,7 @@ async def dispatch_natural_query(update, context, query, params=None):
             db.remember('assistant', f'Contas a pagar exibidas ({target_m or "mês atual"}).')
         return True
 
-    if q_key in ('bills_period', 'day_transactions', 'last_transaction', 'transactions_summary', 'bill_status', 'simulate_purchase'):
+    if q_key in ('bills_period', 'overdue_bills', 'day_transactions', 'last_transaction', 'transactions_summary', 'bill_status', 'simulate_purchase'):
         text = execute_data_query(q_key, p)
         if not text:
             return False

@@ -803,6 +803,78 @@ class RegressionTests(unittest.TestCase):
             self.assertIn('Academia [fixa]', ai_ctx)
             self.assertIn('Fatura Cartão [parcela/avulsa]', ai_ctx)
 
+    def test_overdue_bills_period_ai_context_and_html_chunking(self):
+        from datetime import datetime
+        from config import TZ
+
+        fixed_now = datetime(2026, 12, 1, 21, 55, tzinfo=TZ)
+        with mock.patch.object(db, 'now', lambda: fixed_now):
+            db.insert_transaction('receita', 46626, 'Salário', 'Saldo', '2026-12-01')
+            db.add_fixed_income('Sistema', 7000, 10)
+            db.add_fixed_income('Salário dia 15', 93500, 15)
+            db.add_fixed_income('Salário dia 30', 83000, 30)
+            # 2 atrasadas de novembro (dias 23 e 30 — não podem cair na 2ª quinzena de dez!)
+            db.add_debt(2000, '2026-11-23', 'Combustível Nov 1')
+            db.add_debt(2000, '2026-11-30', 'Combustível Nov 2')
+            # Contas de dezembro (1ª e 2ª quinzena)
+            db.add_debt(20000, '2026-12-06', 'Aluguel')
+            db.add_debt(3500, '2026-12-09', 'Plano celular')
+            db.add_debt(50000, '2026-12-28', 'Faculdade')
+
+            # 1) Período 01/12 a 15/12 inclui aviso explícito das atrasadas + total geral (235 + 40 = 275)
+            res = db.bills_in_period('2026-12-01', '2026-12-15')
+            self.assertEqual(res['total'], 23500)
+            self.assertEqual(res['overdue_total'], 4000)
+            self.assertEqual(res['total_with_overdue'], 27500)
+            txt_p = bot.execute_data_query('bills_period', {'start_date': '2026-12-01', 'end_date': '2026-12-15'})
+            self.assertIn('EM ATRASO', txt_p)
+            self.assertIn('Combustível Nov 1', txt_p)
+            self.assertIn('R$ 235,00', txt_p)
+            self.assertIn('R$ 40,00', txt_p)
+            self.assertIn('R$ 275,00', txt_p)
+
+            # 2) Ferramenta overdue_bills lista APENAS as atrasadas (e nunca meses futuros)
+            upd = fake_update()
+            upd.message.text = 'oq temos de conta atrasada?'
+            ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
+            ok = asyncio.run(bot.dispatch_natural_query(upd, ctx, 'overdue_bills', {}))
+            self.assertTrue(ok)
+            ov_txt = upd.message.sent[-1][0]
+            self.assertIn('CONTAS ATRASADAS EM ABERTO', ov_txt)
+            self.assertIn('Combustível Nov 1', ov_txt)
+            self.assertIn('Combustível Nov 2', ov_txt)
+            self.assertNotIn('Aluguel', ov_txt)
+            self.assertNotIn('Faculdade', ov_txt)
+
+            # Também funciona se roteador devolver query='debts' com status='overdue'
+            upd2 = fake_update()
+            upd2.message.text = 'contas vencidas'
+            ok2 = asyncio.run(bot.dispatch_natural_query(upd2, ctx, 'debts', {'status': 'overdue'}))
+            self.assertTrue(ok2)
+            self.assertIn('CONTAS ATRASADAS EM ABERTO', upd2.message.sent[-1][0])
+
+            # 3) ai_context traz seção dedicada de atrasadas, não duplica 11/2026 e pré-calcula entradas por quinzena (70 + 935 = 1.005,00)
+            ai_ctx = db.ai_context()
+            self.assertIn('=== CONTAS ATRASADAS EM ABERTO (VENCIDAS ANTES DE 01/12/2026) ===', ai_ctx)
+            self.assertIn('Total atrasado em aberto: R$ 40,00 (2 conta(s))', ai_ctx)
+            self.assertNotIn('[Mês 11/2026', ai_ctx)
+            self.assertIn('Atrasadas anteriores: R$ 40,00 (1ª quinzena + atrasadas: R$ 275,00)', ai_ctx)
+            self.assertIn('1ª quinzena (01-15): R$ 235,00 | 2ª quinzena (16-31): R$ 500,00', ai_ctx)
+            self.assertIn('Entradas a receber até dia 15: R$ 1.005,00 | dias 16-31: R$ 830,00', ai_ctx)
+
+            # 4) _split_chunks nunca corta tags HTML ao meio em mensagens > 3800 caracteres
+            long_html = '\n'.join(
+                f'📌 <b>#{i}</b> <b>Conta {i}</b>\n   No mês: <code>R$ 100,00</code> <i>(Saldo total: R$ 342,00)</i> | 🗓 <code>30/01/2027</code>'
+                for i in range(60)
+            )
+            chunks = bot._split_chunks(long_html, 3800)
+            self.assertGreater(len(chunks), 1)
+            for ch in chunks:
+                self.assertLessEqual(len(ch), 3800)
+                self.assertEqual(ch.count('<b>'), ch.count('</b>'))
+                self.assertEqual(ch.count('<i>'), ch.count('</i>'))
+                self.assertEqual(ch.count('<code>'), ch.count('</code>'))
+
 
 if __name__ == '__main__':
     unittest.main()
