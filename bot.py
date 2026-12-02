@@ -367,6 +367,8 @@ async def debt_list(update, context, month=None):
     if not await guard(update): return
     cur_m = db.now().strftime('%Y-%m')
     next_m = db.next_month(cur_m)
+    next2_m = db.next_month(next_m)
+    today_iso = db.now().date().isoformat()
     has_rec = bool(db.get_recurring(active_only=True))
 
     # Garante que as contas fixas do mês atual já existam em `debts` (e do próximo mês quando consultado)
@@ -380,7 +382,8 @@ async def debt_list(update, context, month=None):
         month_set.add(cur_m)
     if has_rec:
         month_set.add(next_m)
-    if month and month != 'all':
+        month_set.add(next2_m)
+    if month and month not in ('all', 'overdue'):
         month_set.add(month)
     months = sorted(month_set)
 
@@ -393,17 +396,29 @@ async def debt_list(update, context, month=None):
         await say(update, '🎉 Parabéns! Nenhuma conta ou dívida em aberto no momento.', keyboard=kb)
         return
 
+    all_open = db.get_debts(open_only=True)
+    overdue_debts = [d for d in all_open if d['due_date'] < today_iso]
+
     if month is None:
         active_month = cur_m if cur_items else months[0]
     elif month == 'all':
         active_month = None
+    elif month == 'overdue':
+        active_month = 'overdue'
     else:
         active_month = month
 
     if active_month == next_m and has_rec:
         db.ensure_month_debts(next_m)
 
-    if active_month:
+    if active_month == 'overdue':
+        items = [{
+            'id': d['id'], 'title': d['title'], 'due_date': d['due_date'],
+            'monthly_due': db.monthly_due_amount(d),
+            'remaining': d['original_amount'] - d['paid_amount'],
+            'recurring_id': d.get('recurring_id'), 'projected': False,
+        } for d in overdue_debts]
+    elif active_month:
         items = db.project_month_debts(active_month, include_overdue=(active_month == cur_m))
         if not items and month is None and len(months) > 1:
             active_month = None
@@ -418,16 +433,19 @@ async def debt_list(update, context, month=None):
                     seen_ids.add(it['id'])
                 items.append(it)
 
-    all_open = db.get_debts(open_only=True)
     total_all = sum(d['original_amount'] - d['paid_amount'] for d in all_open)
     total_month_flow = sum(it['monthly_due'] for it in items)
-    head_label = f'{active_month[5:]}/{active_month[:4]}' if active_month else 'TODOS OS MESES'
-    lines = [f'📅 <b>CONTAS A PAGAR ({head_label}) — fixas + parcelas:</b>\n']
+    if active_month == 'overdue':
+        head_label = 'ATRASADAS'
+        lines = ['🚨 <b>CONTAS ATRASADAS EM ABERTO:</b>\n']
+    else:
+        head_label = f'{active_month[5:]}/{active_month[:4]}' if active_month else 'TODOS OS MESES'
+        lines = [f'📅 <b>CONTAS A PAGAR ({head_label}) — fixas + parcelas:</b>\n']
 
     if not items:
-        lines.append(f'🎉 Nenhuma conta a pagar em <b>{head_label}</b>.\n')
+        empty_msg = '🎉 Nenhuma conta atrasada em aberto.\n' if active_month == 'overdue' else f'🎉 Nenhuma conta a pagar em <b>{head_label}</b>.\n'
+        lines.append(empty_msg)
     else:
-        today_iso = db.now().date().isoformat()
         last_m_hdr = None
         for it in items[:45]:
             d_m = it['due_date'][:7]
@@ -463,15 +481,19 @@ async def debt_list(update, context, month=None):
         if len(items) > 45:
             lines.append(f'... e mais {len(items) - 45} contas.\n')
 
-    if active_month:
+    if active_month == 'overdue':
+        lines.append(f'📆 <b>Total atrasado em aberto:</b> <code>{html.escape(db.brl(total_month_flow))}</code>')
+    elif active_month:
         lines.append(f'📆 <b>Total a pagar em {head_label}:</b> <code>{html.escape(db.brl(total_month_flow))}</code>')
     else:
         lines.append(f'📆 <b>Total listado (fixas + parcelas):</b> <code>{html.escape(db.brl(total_month_flow))}</code>')
     if total_all > 0:
         lines.append(f'💳 <b>Saldo devedor cadastrado em aberto:</b> <code>{html.escape(db.brl(total_all))}</code>')
 
-    display_months = list(months[:3])
-    if active_month and active_month not in display_months:
+    # Botões rolam automaticamente a partir do mês atual (meses passados nunca ocupam espaço aqui)
+    future_months = [m for m in months if m >= cur_m] or months
+    display_months = list(future_months[:3])
+    if active_month and active_month != 'overdue' and active_month not in display_months:
         display_months = sorted(set(display_months[:2] + [active_month]))
     filter_row = [
         InlineKeyboardButton(
@@ -480,14 +502,24 @@ async def debt_list(update, context, month=None):
         )
         for m_str in display_months
     ]
+    extra_filters = []
+    if overdue_debts:
+        extra_filters.append(InlineKeyboardButton(
+            f'{"🔘 " if active_month == "overdue" else "🚨 "}Atrasadas ({len(overdue_debts)})',
+            callback_data='mn:debts:overdue',
+        ))
     if len(months) > 1:
-        filter_row.append(InlineKeyboardButton(f'{"🔘 " if active_month is None else "📋 "}Todas', callback_data='mn:debts:all'))
+        extra_filters.append(InlineKeyboardButton(
+            f'{"🔘 " if active_month is None else "📋 "}Todas',
+            callback_data='mn:debts:all',
+        ))
 
     rows_kb = []
     if filter_row:
-        rows_kb.append(filter_row[:2])
-        if len(filter_row) > 2:
-            rows_kb.append(filter_row[2:])
+        rows_kb.append(filter_row)
+    if extra_filters:
+        rows_kb.append(extra_filters)
+    plan_target = active_month if (active_month and active_month != 'overdue') else cur_m
     rows_kb.extend([
         [InlineKeyboardButton('💳 Registrar pagamento de conta', callback_data='mn:paylist:0')],
         [InlineKeyboardButton('➕ Nova conta a pagar', callback_data='mn:new_debt'),
@@ -495,7 +527,7 @@ async def debt_list(update, context, month=None):
         [InlineKeyboardButton('✏️ Editar data/valor', callback_data='mn:editdebt_list:0'),
          InlineKeyboardButton('🗑️ Excluir conta', callback_data='mn:deldebt_list:0')],
         [InlineKeyboardButton('🔁 Contas fixas', callback_data='mn:rec_list'),
-         InlineKeyboardButton('🧭 Planejamento', callback_data=f'mn:plan:{active_month or cur_m}')],
+         InlineKeyboardButton('🧭 Planejamento', callback_data=f'mn:plan:{plan_target}')],
     ])
     await say(update, '\n'.join(lines), keyboard=InlineKeyboardMarkup(rows_kb), parse_mode='HTML')
 
@@ -697,11 +729,13 @@ async def plan(update, context, month=None):
         else f'💰 *Saldo atual disponível em caixa:* `{db.brl(cp["opening_balance"])}`'
     )
 
-    detail_lines = [
-        f'📊 *Contas Comprometidas — {m_br}:*',
+    detail_lines = [f'📊 *Contas Comprometidas — {m_br}:*']
+    if cp.get('overdue_total', 0) > 0:
+        detail_lines.append(f'• ⚠️ *Atrasadas (meses anteriores):* `{db.brl(cp["overdue_total"])}` ({len(cp["overdue_items"])} contas)')
+    detail_lines.extend([
         f'• *1ª Quinzena (dias 01 a 15):* `{db.brl(cp["q1_total"])}` ({len(cp["q1_items"])} contas)',
         f'• *2ª Quinzena (dias 16 a 31):* `{db.brl(cp["q2_total"])}` ({len(cp["q2_items"])} contas)',
-    ]
+    ])
     if cp['projected_fixed_total'] > 0:
         detail_lines.append(f'  ↳ *Contas já lançadas em {m_br}:* `{db.brl(cp["registered_total"])}`')
         detail_lines.append(f'  ↳ *Contas fixas/recorrentes previstas:* `{db.brl(cp["projected_fixed_total"])}`')
@@ -783,7 +817,9 @@ async def plan(update, context, month=None):
         *var_lines,
     ]
 
-    plan_months = sorted({cp['start_m'], db.next_month(cp['start_m']), *debt_months[:3]})[:3]
+    future_debt_months = [m for m in debt_months if m >= cp['start_m']]
+    next2_m = db.next_month(db.next_month(cp['start_m']))
+    plan_months = sorted({cp['start_m'], db.next_month(cp['start_m']), next2_m, *future_debt_months[:3]})[:3]
     m_buttons = [
         InlineKeyboardButton(f'{"🔘 " if m == target_m else "📅 "}{m[5:]}/{m[:4]}', callback_data=f'mn:plan:{m}')
         for m in plan_months

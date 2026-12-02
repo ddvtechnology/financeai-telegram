@@ -430,13 +430,15 @@ def cumulative_planning(target_m=None, extra_outflows_by_month=None):
         exp_items = [e for e in all_expected if (e['expected_date'][:7] <= m if m == current else e['expected_date'][:7] == m)]
         exp_total = sum(e['amount'] for e in exp_items)
 
-        q1_items = [x for x in items if int(x['due_date'][8:10]) <= 15]
-        q2_items = [x for x in items if int(x['due_date'][8:10]) > 15]
+        overdue_items = [x for x in items if x['due_date'][:7] < m]
+        q1_items = [x for x in items if x['due_date'][:7] == m and int(x['due_date'][8:10]) <= 15]
+        q2_items = [x for x in items if x['due_date'][:7] == m and int(x['due_date'][8:10]) > 15]
+        overdue_total = sum(x['monthly_due'] for x in overdue_items)
         q1_total = sum(x['monthly_due'] for x in q1_items)
         q2_total = sum(x['monthly_due'] for x in q2_items)
         registered_total = sum(x['monthly_due'] for x in items if not x['projected'])
         projected_fixed_total = sum(x['monthly_due'] for x in items if x['projected'])
-        flow_total = q1_total + q2_total
+        flow_total = overdue_total + q1_total + q2_total
 
         sim_extra_outs = list((extra_outflows_by_month or {}).get(m, []))
         sim = _simulate_month_cashflow(m, opening, items, inc_info, extra_incomes=exp_items, extra_outflows=sim_extra_outs)
@@ -458,7 +460,8 @@ def cumulative_planning(target_m=None, extra_outflows_by_month=None):
         step_data[m] = {
             'month': m, 'start_m': start_m, 'opening_balance': opening,
             'income_info': inc_info, 'expected_extra_items': exp_items, 'expected_extra_total': exp_total,
-            'items': items, 'q1_items': q1_items, 'q2_items': q2_items,
+            'items': items, 'overdue_items': overdue_items, 'overdue_total': overdue_total,
+            'q1_items': q1_items, 'q2_items': q2_items,
             'q1_total': q1_total, 'q2_total': q2_total,
             'registered_total': registered_total, 'projected_fixed_total': projected_fixed_total,
             'flow_total': flow_total, 'closing_balance': closing,

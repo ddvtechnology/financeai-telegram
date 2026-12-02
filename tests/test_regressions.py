@@ -875,6 +875,48 @@ class RegressionTests(unittest.TestCase):
                 self.assertEqual(ch.count('<i>'), ch.count('</i>'))
                 self.assertEqual(ch.count('<code>'), ch.count('</code>'))
 
+            # 5) Virada autônoma de mês: botões de Contas a Pagar e Planejamento nunca mostram mês passado (11/2026),
+            # e botão dinâmico "🚨 Atrasadas (2)" aparece e some sozinho ao quitar.
+            db.add_recurring('Aluguel Fixo', 20000, 6, last_generated='2026-12')
+            cp_dec = db.cumulative_planning('2026-12')
+            self.assertEqual(cp_dec['overdue_total'], 4000)
+            self.assertEqual(cp_dec['q1_total'], 23500)
+            self.assertEqual(cp_dec['q2_total'], 50000)
+            self.assertEqual(cp_dec['flow_total'], 77500)
+
+            msg_dl = SimpleNamespace(text='', reply_text=mock.AsyncMock())
+            upd_dl = SimpleNamespace(message=msg_dl, effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE), effective_user=SimpleNamespace(id=1))
+            with mock.patch.object(bot, 'OWNER_ID', 1):
+                asyncio.run(bot.debt_list(upd_dl, ctx))
+                kb = msg_dl.reply_text.call_args.kwargs['reply_markup']
+                btn_texts = [b.text for row in kb.inline_keyboard for b in row]
+                btn_cbs = [b.callback_data for row in kb.inline_keyboard for b in row]
+                self.assertFalse(any('11/2026' in t for t in btn_texts), f'Mês passado não deve aparecer nos botões: {btn_texts}')
+                self.assertTrue(any('12/2026' in t for t in btn_texts))
+                self.assertTrue(any('01/2027' in t for t in btn_texts))
+                self.assertTrue(any('02/2027' in t for t in btn_texts))
+                self.assertIn('mn:debts:overdue', btn_cbs)
+
+                # Filtro mn:debts:overdue mostra só as atrasadas e aponta planejamento para 2026-12
+                msg_ov = SimpleNamespace(text='', reply_text=mock.AsyncMock())
+                upd_ov = SimpleNamespace(message=msg_ov, effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE), effective_user=SimpleNamespace(id=1))
+                asyncio.run(bot.debt_list(upd_ov, ctx, month='overdue'))
+                ov_body = msg_ov.reply_text.call_args.args[0]
+                ov_cbs = [b.callback_data for row in msg_ov.reply_text.call_args.kwargs['reply_markup'].inline_keyboard for b in row]
+                self.assertIn('Combustível Nov 1', ov_body)
+                self.assertNotIn('Faculdade', ov_body)
+                self.assertIn('mn:plan:2026-12', ov_cbs)
+
+                # Planejamento também não mostra botão de 11/2026 e exibe atrasadas separadas das quinzenas
+                msg_pl = SimpleNamespace(text='', reply_text=mock.AsyncMock())
+                upd_pl = SimpleNamespace(message=msg_pl, effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE), effective_user=SimpleNamespace(id=1))
+                asyncio.run(bot.plan(upd_pl, ctx))
+                pl_body = msg_pl.reply_text.call_args.args[0]
+                pl_btns = [b.text for row in msg_pl.reply_text.call_args.kwargs['reply_markup'].inline_keyboard for b in row]
+                self.assertIn('Atrasadas (meses anteriores)', pl_body)
+                self.assertFalse(any('11/2026' in t for t in pl_btns), f'Planejamento não deve mostrar 11/2026: {pl_btns}')
+                self.assertTrue(any('02/2027' in t for t in pl_btns))
+
 
 if __name__ == '__main__':
     unittest.main()
