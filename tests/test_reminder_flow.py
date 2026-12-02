@@ -82,8 +82,9 @@ class ReminderFlowTests(unittest.TestCase):
         self.assertIn('já passaram', update.message.replies[0])
 
     def test_looks_financial_routes_reminder_phrases(self):
+        import queries
         for text in ('me avisa às 15h', 'me lembre amanhã às 8', 'alarme para as 6h', 'lembrar de pagar'):
-            self.assertTrue(bot.looks_financial(text), text)
+            self.assertTrue(queries.looks_financial(text), text)
 
     def test_due_reminders_compare_real_datetimes(self):
         db.insert_reminder('2026-10-22T07:58:00-03:00', 'agora')            # igual a NOW: vence

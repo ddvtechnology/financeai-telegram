@@ -341,13 +341,16 @@ class RegressionTests(unittest.TestCase):
                 self.assertIn('Plano celular', msg_photo.reply_text.call_args.args[0])
 
     def test_installment_creation_flow(self):
+        from datetime import datetime
+        from config import TZ
+        fixed_now = datetime(2026, 11, 10, 12, 0, tzinfo=TZ)
         ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
         msg = SimpleNamespace(text='', reply_text=mock.AsyncMock(), reply_document=mock.AsyncMock())
         q = SimpleNamespace(data='mn:new_installment', message=msg, answer=mock.AsyncMock(), edit_message_text=mock.AsyncMock())
         upd = SimpleNamespace(effective_chat=SimpleNamespace(type=bot.ChatType.PRIVATE),
                               effective_user=SimpleNamespace(id=1), message=None, callback_query=q)
 
-        with mock.patch.object(bot, 'OWNER_ID', 1):
+        with mock.patch.object(bot, 'OWNER_ID', 1), mock.patch.object(db, 'now', lambda: fixed_now):
             # 1. Clica no botão "🔢 Dívida parcelada"
             asyncio.run(bot.menu_callback(upd, ctx))
             state = ctx.application.bot_data['edit_debt_state'][1]
@@ -441,17 +444,17 @@ class RegressionTests(unittest.TestCase):
         self.assertIn('Sistema Joaninha baby kids', ctx_text)
 
     def test_improvements_1_2_3_4(self):
-        # 1. Consultas diretas ao banco sem IA
+        # 1. Consultas estruturadas diretas no SQLite (via queries.execute_data_query)
         today_iso = db.now().date().isoformat()
         tx_inc = db.insert_transaction('receita', 6000, 'Renda Extra', 'Design', today_iso)
         tx_exp = db.insert_transaction('despesa', 4500, 'Saúde', 'Farmácia', today_iso)
-        ans_last = bot.direct_db_answer('qual minha ultima receira?')
+        ans_last = bot.execute_data_query('last_transaction', {'kind': 'receita'})
         self.assertIsNotNone(ans_last)
         self.assertIn('Design', ans_last)
         self.assertIn('60,00', ans_last)
-        ans_today = bot.direct_db_answer('quanto gastei hoje?')
+        ans_today = bot.execute_data_query('transactions_summary', {'start_date': today_iso, 'end_date': today_iso, 'kind': 'despesa'})
         self.assertIn('45,00', ans_today)
-        ans_term = bot.direct_db_answer('quanto gastei com farmacia este mes?')
+        ans_term = bot.execute_data_query('transactions_summary', {'month': today_iso[:7], 'kind': 'despesa', 'term': 'farmacia'})
         self.assertIn('45,00', ans_term)
 
         # 2. Receitas fixas configuráveis (banco novo começa limpo, sem dados hardcoded)
@@ -506,20 +509,19 @@ class RegressionTests(unittest.TestCase):
             dates = [t['occurred_at'][:10] for t in txs]
             self.assertEqual(dates, sorted(dates, reverse=True))
 
-            bot_data = {}
-            ans1 = bot.direct_db_answer('Somente dia 09/11', bot_data)
+            ans1 = bot.execute_data_query('day_transactions', {'date': '2026-11-09'})
             self.assertIsNotNone(ans1)
             self.assertIn('Plano celular', ans1)
             self.assertIn('Sistema Joaninha', ans1)
-            ans2 = bot.direct_db_answer('Quero sabe oq paguei nesse dia', bot_data)
+            ans2 = bot.execute_data_query('day_transactions', {'date': '2026-11-09', 'kind': 'despesa'})
             self.assertIsNotNone(ans2)
             self.assertIn('Plano celular', ans2)
             self.assertNotIn('Sistema Joaninha', ans2)
 
-            # 1b. Pergunta direta se conta já foi paga no mês (caso real do celular em 09/11)
+            # 1b. Conferência de status de conta no mês (paga vs em aberto)
             did_cel = db.add_debt(3500, '2026-11-09', 'Plano celular')
             db.pay_debt(did_cel, 3500, occurred_date='2026-11-09')
-            ans_cel = bot.direct_db_answer('Gastaria de saber se ja foi pago a conta do celular esse mes', bot_data)
+            ans_cel = bot.execute_data_query('bill_status', {'term': 'celular', 'month': '2026-11'})
             self.assertIsNotNone(ans_cel)
             self.assertIn('PAGA', ans_cel)
             self.assertIn('09/11/2026', ans_cel)
@@ -635,8 +637,8 @@ class RegressionTests(unittest.TestCase):
                 asyncio.run(bot.natural_action_callback(upd_q, ctx))
             self.assertFalse(any(d['id'] == comb_id for d in db.get_debts(open_only=True)))
 
-            # 5. Simulador determinístico ("Posso gastar 200 hoje?" / "Posso parcelar 600 em 3x?") + Conferência de saldo
-            sim_ans = bot.direct_db_answer('Posso parcelar 600 em 3x dia 10?', {})
+            # 5. Simulador determinístico via execute_data_query + Conferência de saldo
+            sim_ans = bot.execute_data_query('simulate_purchase', {'amount': '600.00', 'installments': 3, 'first_due_date': '2026-12-10'})
             self.assertIsNotNone(sim_ans)
             self.assertIn('SIMULAÇÃO', sim_ans)
             self.assertIn('3x', sim_ans)
@@ -679,12 +681,13 @@ class RegressionTests(unittest.TestCase):
             db.add_debt(16400, '2026-12-20', 'Cartão Tablet [2/3]')
             db.add_debt(16400, '2027-01-20', 'Cartão Tablet [3/3]')
 
-            # Perguntar em linguagem natural "quais contas a pagar em dezembro?" mostra FIXAS + PARCELAS (sem IA!)
+            # Roteador AI-First retorna query='debts' com month='2026-12' -> mostra FIXAS + PARCELAS juntas!
             upd = fake_update('quais contas a pagar em dezembro?')
             upd.message.text = 'quais contas a pagar em dezembro?'
             upd.message.chat = SimpleNamespace(send_action=mock.AsyncMock())
             ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
-            with mock.patch.object(bot.ai, 'interpret_message', side_effect=AssertionError('Não deve chamar IA')):
+            routed_dec = {'type': 'query', 'query': 'debts', 'params': {'month': '2026-12'}}
+            with mock.patch.object(bot.ai, 'interpret_message', mock.AsyncMock(return_value=routed_dec)):
                 asyncio.run(bot.chat(upd, ctx))
 
             dec_html, dec_mode = upd.message.sent[0]
@@ -708,19 +711,18 @@ class RegressionTests(unittest.TestCase):
             upd_jan = fake_update('o que tenho pra pagar em janeiro?')
             upd_jan.message.text = 'o que tenho pra pagar em janeiro?'
             upd_jan.message.chat = SimpleNamespace(send_action=mock.AsyncMock())
-            asyncio.run(bot.chat(upd_jan, ctx))
+            routed_jan = {'type': 'query', 'query': 'debts', 'params': {'month': '2027-01'}}
+            with mock.patch.object(bot.ai, 'interpret_message', mock.AsyncMock(return_value=routed_jan)):
+                asyncio.run(bot.chat(upd_jan, ctx))
             jan_html = upd_jan.message.sent[0][0]
             self.assertIn('Academia', jan_html)
             self.assertIn('Aluguel', jan_html)
             self.assertIn('Cartão Tablet [3/3]', jan_html)
             self.assertIn('fixa prevista', jan_html)
             self.assertEqual(db.cumulative_planning('2027-01')['flow_total'], 9000 + 20000 + 16400)
-
-            # Não intercepta perguntas sobre recebimentos
-            self.assertEqual(bot.asks_debts('quanto tenho a receber em dezembro?'), (False, None))
             self.assertIsNotNone(rec_alug)
 
-    def test_groq_model_and_unified_period_queries_and_timeline_context(self):
+    def test_groq_3model_stack_and_ai_first_period_routing_and_timeline_context(self):
         import io
         from datetime import datetime
         from config import TZ
@@ -729,30 +731,44 @@ class RegressionTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *a): return False
 
-        # 1. Groq (openai/gpt-oss-120b) envia max_completion_tokens=2048, top_p=1, temperature=1, reasoning_effort=medium
-        captured = {}
+        # 1. Pilha Groq 3 modelos: 120B para análise, 20B para roteamento JSON, e fallback automático para Qwen 3.8 27B em 429
+        calls = []
         def fake_open(req, timeout=0):
-            captured['url'] = req.full_url
-            captured['auth'] = req.get_header('Authorization')
-            captured['ua'] = req.get_header('User-agent')
-            captured['body'] = json.loads(req.data.decode('utf-8'))
-            return FakeResp(json.dumps({'choices': [{'message': {'content': 'Análise ok'}, 'finish_reason': 'stop'}]}).encode())
+            body = json.loads(req.data.decode('utf-8'))
+            calls.append((req.full_url, req.get_header('Authorization'), req.get_header('User-agent'), body))
+            if body['model'] == 'openai/gpt-oss-120b' and len(calls) >= 3:
+                raise urllib.error.HTTPError(req.full_url, 429, 'rate limit', {}, None)
+            content = '{"type":"chat"}' if body.get('response_format') else 'Análise ok'
+            return FakeResp(json.dumps({'choices': [{'message': {'content': content}, 'finish_reason': 'stop'}]}).encode())
 
-        with mock.patch.dict(ai.MODELS, {'rapido': ('openai/gpt-oss-120b', 'gsk_test'), 'avancado': ('m2', ''), 'gemini': ('g', '')}), \
-                mock.patch.object(ai.urllib.request, 'urlopen', fake_open):
+        with mock.patch.dict(ai.MODELS, {'rapido': ('openai/gpt-oss-120b', 'gsk_test'), 'avancado': ('m2', ''), 'gemini': ('gemini-3.5-flash-lite', '')}), \
+                mock.patch.object(ai.urllib.request, 'urlopen', fake_open), \
+                mock.patch('time.sleep'):
+            # 1a. Análise usa openai/gpt-oss-120b (reasoning_effort=medium, max_completion_tokens=2048)
             resp, used, extra = ai._request_with_fallback('analise meu planejamento', [{'role': 'user', 'content': 'oi'}], 2048, 0.3)
-        self.assertEqual((resp, used, extra), ('Análise ok', 'rapido', ''))
-        self.assertEqual(captured['url'], ai.GROQ_URL)
-        self.assertEqual(captured['auth'], 'Bearer gsk_test')
-        self.assertTrue(captured['ua'])
-        self.assertEqual(captured['body']['model'], 'openai/gpt-oss-120b')
-        self.assertEqual(captured['body']['max_completion_tokens'], 2048)
-        self.assertEqual(captured['body']['top_p'], 1)
-        self.assertEqual(captured['body']['temperature'], 1.0)
-        self.assertEqual(captured['body']['reasoning_effort'], 'medium')
+            self.assertEqual((resp, used, extra), ('Análise ok', 'rapido', ''))
+            self.assertEqual(calls[0][0], ai.GROQ_URL)
+            self.assertEqual(calls[0][1], 'Bearer gsk_test')
+            self.assertTrue(calls[0][2])
+            self.assertEqual(calls[0][3]['model'], 'openai/gpt-oss-120b')
+            self.assertEqual(calls[0][3]['max_completion_tokens'], 2048)
+            self.assertEqual(calls[0][3]['reasoning_effort'], 'medium')
+
+            # 1b. Roteador JSON (interpret_message) usa openai/gpt-oss-20b (reasoning_effort=low + json_object)
+            res_interp = asyncio.run(ai.interpret_message('Quais contas do mês 12/2026 até o dia 15/12/2026?'))
+            self.assertEqual(res_interp['type'], 'chat')
+            self.assertEqual(calls[1][3]['model'], 'openai/gpt-oss-20b')
+            self.assertEqual(calls[1][3]['reasoning_effort'], 'low')
+            self.assertEqual(calls[1][3]['response_format'], {'type': 'json_object'})
+
+            # 1c. Se 120b bater 429, faz fallback automático interno para qwen/qwen3.8-27b com reasoning_format=parsed!
+            resp_fb, used_fb, _ = ai._request_with_fallback('analise', [{'role': 'user', 'content': 'teste'}], 2048, 0.3)
+            self.assertEqual((resp_fb, used_fb), ('Análise ok', 'rapido'))
+            self.assertEqual(calls[-1][3]['model'], 'qwen/qwen3.8-27b')
+            self.assertEqual(calls[-1][3]['reasoning_format'], 'parsed')
         self.assertEqual(ai.MODELS['gemini'][0], 'gemini-3.5-flash-lite')
 
-        # 2. Subperíodo unificado (fixas + não fixas juntas) e contexto cronológico para a IA
+        # 2. Roteamento AI-First para subperíodo ("Quais contas do mês 12/2026 até o dia 15/12/2026?") + memória conversacional
         fixed_now = datetime(2026, 11, 30, 19, 30, tzinfo=TZ)
         with mock.patch.object(db, 'now', lambda: fixed_now):
             db.insert_transaction('receita', 50000, 'Salário', 'Saldo', '2026-11-30')
@@ -761,12 +777,15 @@ class RegressionTests(unittest.TestCase):
             db.add_debt(12000, '2026-12-12', 'Fatura Cartão')
             db.add_debt(30000, '2026-12-25', 'Faculdade')
 
-            # Pergunta de período ("1ª quinzena de dezembro") une fixas + não fixas até dia 15
             upd = fake_update()
-            upd.message.text = 'quanto tenho pra pagar na primeira quinzena de dezembro?'
+            upd.message.text = 'Quais contas do mês 12/2026 até o dia 15/12/2026?'
             upd.message.chat = SimpleNamespace(send_action=mock.AsyncMock())
             ctx = SimpleNamespace(application=SimpleNamespace(bot_data={}), args=[])
-            with mock.patch.object(bot.ai, 'interpret_message', side_effect=AssertionError('Não deve chamar IA')):
+            routed_period = {
+                'type': 'query', 'query': 'debts',
+                'params': {'start_date': '2026-12-01', 'end_date': '2026-12-15'},
+            }
+            with mock.patch.object(bot.ai, 'interpret_message', mock.AsyncMock(return_value=routed_period)):
                 asyncio.run(bot.chat(upd, ctx))
             period_txt = upd.message.sent[0][0]
             self.assertIn('Academia', period_txt)
@@ -774,9 +793,8 @@ class RegressionTests(unittest.TestCase):
             self.assertIn('Fatura Cartão', period_txt)
             self.assertNotIn('Faculdade', period_txt)
             self.assertIn('R$ 404,91', period_txt)  # 84,91 + 200,00 + 120,00
-
-            # Pergunta analítica NÃO é interceptada por asks_debts (vai para a IA fazer análise!)
-            self.assertEqual(bot.asks_debts('analise minha primeira quinzena de dezembro, vai faltar dinheiro?'), (False, None))
+            # Verifica que o turno foi salvo em messages para permitir continuações naturais ("e depois do dia 15?")
+            self.assertGreaterEqual(len(db.last_messages(4)), 2)
 
             # ai_context inclui agenda unificada + fluxo dia a dia (inclusive antes das entradas)
             ai_ctx = db.ai_context()

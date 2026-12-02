@@ -45,6 +45,8 @@ OWNER = os.getenv('TELEGRAM_OWNER_ID', '').strip()
 OWNER_ID = int(OWNER) if OWNER.isdigit() else 0
 GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions'
 GROQ_MODEL = os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b').strip() or 'openai/gpt-oss-120b'
+GROQ_ROUTER_MODEL = os.getenv('GROQ_ROUTER_MODEL', 'openai/gpt-oss-20b').strip() or 'openai/gpt-oss-20b'
+GROQ_FALLBACK_MODEL = os.getenv('GROQ_FALLBACK_MODEL', 'qwen/qwen3.8-27b').strip() or 'qwen/qwen3.8-27b'
 GROQ_REASONING_EFFORT = os.getenv('GROQ_REASONING_EFFORT', 'medium').strip().lower()
 if GROQ_REASONING_EFFORT not in ('low', 'medium', 'high'):
     GROQ_REASONING_EFFORT = 'medium'

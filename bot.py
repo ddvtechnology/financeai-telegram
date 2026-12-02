@@ -30,9 +30,7 @@ import quick
 import when
 from config import (BASE, BATTERY_ALERTS, BATTERY_FULL_ALERT, BATTERY_LEVELS, MORNING_HOUR,
                     MODELS, OWNER_ID, TOKEN, TZ, TZ_NAME)
-from queries import (asks_battery, asks_debts, asks_history, direct_db_answer,
-                     extract_date_period, extract_target_month, format_period_bills,
-                     looks_financial, normalized)
+from queries import asks_battery, execute_data_query, normalized
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 # httpx registra a URL completa das requisições, que contém o token do bot: mantém só avisos/erros.
@@ -895,7 +893,7 @@ def mode_keyboard():
     gemini_icon = '🔘 ' if current == 'gemini' else ''
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f'{auto_icon}⚡ Automático (Recomendado)', callback_data='mode:auto')],
-        [InlineKeyboardButton(f'{rapido_icon}🚀 Rápido (Groq — GPT-OSS 120B)', callback_data='mode:rapido')],
+        [InlineKeyboardButton(f'{rapido_icon}🚀 Rápido (Groq — GPT-OSS 20B/120B)', callback_data='mode:rapido')],
         [InlineKeyboardButton(f'{avancado_icon}🧠 Avançado (NVIDIA Ultra 550B)', callback_data='mode:avancado')],
         [InlineKeyboardButton(f'{gemini_icon}✨ Gemini 3.5 Flash Lite', callback_data='mode:gemini')],
     ])
@@ -1679,9 +1677,9 @@ async def _chat(update, context):
     if asks_battery(prompt):
         await battery_cmd(update, context); return
 
-    wanted = asks_history(prompt)
-    if wanted:
-        await history(update, context, None if wanted == 'todas' else wanted); return
+    clock_reply = ai.clock_answer(prompt)
+    if clock_reply:
+        await say(update, clock_reply); return
 
     user_id = update.effective_user.id
     edit_states = context.application.bot_data.setdefault('edit_debt_state', {})
@@ -1707,24 +1705,11 @@ async def _chat(update, context):
         await say(update, 'Tudo bem, cancelei a operação pendente. Nenhum registro foi feito.')
         return
 
-    if not previous:
-        direct_ans = direct_db_answer(prompt, context.application.bot_data)
-        if direct_ans:
-            await say(update, direct_ans); return
-        want_debts, target_month = asks_debts(prompt)
-        if want_debts:
-            period = extract_date_period(prompt)
-            if period:
-                await say(update, format_period_bills(*period))
-            else:
-                await debt_list(update, context, month=target_month)
-            return
-
     waiter = Waiting(update)
     waiter.start()
     try:
-        # Perguntas gerais vão direto ao chat. Mensagens sobre dinheiro passam pelo interpretador.
-        if not previous and not looks_financial(prompt):
+        # Saudações simples vão direto ao chat (1 chamada); todo texto livre passa pelo roteador AI-First.
+        if not previous and not ai.needs_financial_context(prompt):
             result_text = await ai.answer(prompt)
             await say(update, result_text)
             return
@@ -1763,7 +1748,7 @@ async def _chat(update, context):
             question = str(result.get('question') or '').strip() or 'Pode explicar um pouco melhor o que você quer registrar?'
             await store_clarification(update, context, prompt, result, question, previous)
             return
-        if intent == 'query' and await dispatch_natural_query(update, context, result.get('query')):
+        if intent == 'query' and await dispatch_natural_query(update, context, result.get('query'), result.get('params')):
             drafts.pop(user_id, None)
             return
 
@@ -1989,25 +1974,26 @@ async def prepare_natural_reminder(update, context, result, prompt, previous=Non
         'Posso salvar esse lembrete?')
 
 
-async def dispatch_natural_query(update, context, query):
-    """Encaminha consultas interpretadas a rotinas locais verificáveis."""
-    # Guardrail: nunca disparar help_cmd se a mensagem contém conteúdo financeiro.
-    # O classificador pode falhar — este bloqueio em código é o safety net definitivo.
+async def dispatch_natural_query(update, context, query, params=None):
+    """Encaminha consultas estruturadas (escolhidas pela IA) para executores locais 100% SQLite."""
     prompt = (update.message.text or '') if update.message else ''
-    if str(query or '').strip().lower() == 'help' and (
+    q_key = str(query or '').strip().lower()
+    p = params if isinstance(params, dict) else {}
+
+    # Guardrail: nunca disparar help_cmd se a mensagem contém conteúdo financeiro.
+    if q_key == 'help' and (
         re.search(r'R\$', prompt) or
         re.search(r'\b(salário|salario|estimado|contrato|prefeitura|receber|complemento|'
                   r'pagar|pagamento|dívida|divida|conta|despesa|receita|saldo|'
                   r'dia\s+\d|^\d+º|útil|fatura|adiantamento|renda|empréstimo)\b', prompt, re.I)
     ):
-        # Redireciona para resposta conversacional em vez de exibir o tutorial
         log.info('Guardrail: query help bloqueado para mensagem financeira')
         result_text = await ai.answer(prompt)
         await say(update, result_text)
         return True
 
     # Guardrail: nunca disparar debt_list (debts) se a mensagem é sobre recebimento ou salário.
-    if str(query or '').strip().lower() == 'debts' and (
+    if q_key == 'debts' and (
         re.search(r'\b(receb|sal[aá]rio|complemento|adiantamento|ganh|renda|prefeitura|contrato|a receber)\b', prompt, re.I)
     ):
         log.info('Guardrail: query debts bloqueado para mensagem de recebimento')
@@ -2015,29 +2001,56 @@ async def dispatch_natural_query(update, context, query):
         await say(update, result_text)
         return True
 
-    # Guardrail: se o usuário perguntou por uma data específica ("dia 09/11", "nesse dia"), não despejar histórico genérico.
-    if str(query or '').strip().lower() == 'history':
-        bot_data = getattr(getattr(context, 'application', None), 'bot_data', None)
-        direct_ans = direct_db_answer(prompt, bot_data)
-        if direct_ans:
-            await say(update, direct_ans)
-            return True
+    def _valid_m(val):
+        s = str(val or '').strip()
+        if s == 'all':
+            return 'all'
+        return s if re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])', s) else None
 
-    q_key = str(query or '').strip().lower()
-    target_month = extract_target_month(prompt)
     if q_key == 'debts':
-        period = extract_date_period(prompt)
-        if period:
-            await say(update, format_period_bills(*period))
-        else:
-            await debt_list(update, context, month=target_month)
+        if p.get('start_date') and p.get('end_date'):
+            text = execute_data_query('bills_period', p)
+            if text:
+                await say(update, text)
+                if prompt:
+                    db.remember('user', prompt)
+                    db.remember('assistant', text[:600])
+                return True
+        target_m = _valid_m(p.get('month'))
+        await debt_list(update, context, month=target_m)
+        if prompt:
+            db.remember('user', prompt)
+            db.remember('assistant', f'Contas a pagar exibidas ({target_m or "mês atual"}).')
         return True
+
+    if q_key in ('bills_period', 'day_transactions', 'last_transaction', 'transactions_summary', 'bill_status', 'simulate_purchase'):
+        text = execute_data_query(q_key, p)
+        if not text:
+            return False
+        await say(update, text)
+        if prompt:
+            db.remember('user', prompt)
+            db.remember('assistant', text[:600])
+        return True
+
     if q_key == 'plan':
-        await plan(update, context, month=None if target_month == 'all' else target_month)
+        target_m = _valid_m(p.get('month'))
+        await plan(update, context, month=None if target_m == 'all' else target_m)
         return True
+
+    if q_key == 'report':
+        target_m = _valid_m(p.get('month'))
+        await report(update, context, month=None if target_m == 'all' else target_m)
+        return True
+
+    if q_key == 'history':
+        kind = p.get('kind') if p.get('kind') in ('receita', 'despesa') else None
+        await history(update, context, kind=kind)
+        return True
+
     handlers = {
-        'balance': balance, 'report': report,
-        'history': history, 'reminders': reminder_list,
+        'balance': balance,
+        'reminders': reminder_list,
         'help': help_cmd,
     }
     handler = handlers.get(q_key)

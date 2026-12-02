@@ -18,11 +18,13 @@ Agente financeiro pessoal no Telegram com banco **SQLite local ACID**, planejame
 
 ## Modelos de IA configurados
 
-| Modo | Provedor | Modelo padrão | Uso principal |
+| Papel / Modo | Provedor | Modelo padrão | Uso principal |
 |---|---|---|---|
-| **Rápido** | Groq | `openai/gpt-oss-120b` (`reasoning_effort=medium`) | Chat, análises rápidas e extração estruturada |
-| **Avançado** | NVIDIA Build (opcional) | `nvidia/nemotron-3-ultra-550b-a55b` | Análises financeiras complexas (no modo Automático) |
-| **Gemini** | Google AI Studio | `gemini-3.5-flash-lite` | Leitura de fotos/PDFs, chat e fallback automático |
+| **Roteador AI-First** | Groq | `openai/gpt-oss-20b` (`reasoning_effort=low`) | Intenção + extração estruturada de parâmetros (cota própria) |
+| **Analista (Rápido)** | Groq | `openai/gpt-oss-120b` (`reasoning_effort=medium`) | Análises de planejamento, caixa e conversa (cota própria) |
+| **Fallback Groq** | Groq | `qwen/qwen3.8-27b` | Reserva automática na Groq se 20B/120B atingir `429` (+200k tok/dia) |
+| **Avançado (opcional)** | NVIDIA Build | `nvidia/nemotron-3-ultra-550b-a55b` | Análises financeiras complexas (opcional no `.env`) |
+| **Gemini (Multimodal)** | Google AI Studio | `gemini-3.5-flash-lite` | Leitura de fotos/PDFs, chat e fallback final |
 
 No modo **Automático**, o agente usa automaticamente os provedores cuja chave estiver preenchida no `.env` e faz fallback transparente se algum serviço ficar indisponível.
 
